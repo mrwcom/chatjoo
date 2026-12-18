@@ -1,6 +1,7 @@
-"""Bootstrap empty PostgreSQL schema. Use Alembic migrations for later changes."""
-from .db import init_schema
+"""Apply versioned SQLite migrations to the configured database."""
+
+from .database import database_path, initialize_database
 
 if __name__ == '__main__':
-    init_schema()
-    print('Database schema initialized.')
+    version = initialize_database()
+    print(f'SQLite schema version {version} is ready at {database_path()}')

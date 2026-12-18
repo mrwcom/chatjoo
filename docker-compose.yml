@@ -1,30 +1,10 @@
 services:
-  postgres:
-    image: postgres:16-alpine
-    restart: unless-stopped
-    environment:
-      POSTGRES_DB: anonbot
-      POSTGRES_USER: anonbot
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U anonbot -d anonbot"]
-      interval: 5s
-      timeout: 3s
-      retries: 20
-
   redis:
     image: redis:7-alpine
     restart: unless-stopped
     environment:
       REDIS_PASSWORD: ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
-    command:
-      - redis-server
-      - --appendonly
-      - "yes"
-      - --requirepass
-      - ${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}
+    command: ["sh", "-c", "exec redis-server --appendonly yes --requirepass \"$$REDIS_PASSWORD\""]
     volumes:
       - redis_data:/data
     healthcheck:
@@ -33,22 +13,79 @@ services:
       timeout: 3s
       retries: 20
 
+  migrate:
+    build: .
+    command: ["python", "-m", "app.init_db"]
+    restart: "no"
+    env_file:
+      - .env
+    environment:
+      CHATJOO_DATABASE_PATH: /data/chatjoo.sqlite3
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
+    volumes:
+      - chatjoo_data:/data
+
   admin_api:
     build: .
+    command: ["uvicorn", "app.api:app", "--host", "0.0.0.0", "--port", "8088"]
     restart: unless-stopped
     env_file:
       - .env
     environment:
-      DATABASE_URL: postgresql+psycopg://anonbot:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@postgres:5432/anonbot
+      CHATJOO_DATABASE_PATH: /data/chatjoo.sqlite3
       REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
     ports:
-      - "8088:8088"
+      - "127.0.0.1:8088:8088"
+    volumes:
+      - chatjoo_data:/data
     depends_on:
-      postgres:
+      migrate:
+        condition: service_completed_successfully
+      redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8088/health', timeout=2)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  bot:
+    build: .
+    command: ["python", "bot.py"]
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      CHATJOO_DATABASE_PATH: /data/chatjoo.sqlite3
+      REDIS_URL: redis://:${REDIS_PASSWORD:?Set REDIS_PASSWORD in .env}@redis:6379/0
+      DATABASE_URL: null
+      POSTGRES_PASSWORD: null
+    volumes:
+      - chatjoo_data:/data
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
       redis:
         condition: service_healthy
 
+  # Retained for explicit inspection/export only. This service and its volume
+  # are not dependencies of the SQLite application stack.
+  postgres:
+    image: postgres:16-alpine
+    profiles: ["legacy-preserve"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: anonbot
+      POSTGRES_USER: anonbot
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+
 volumes:
-  postgres_data:
+  chatjoo_data:
   redis_data:
+  postgres_data:

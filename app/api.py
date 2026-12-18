@@ -1,128 +1,283 @@
-from datetime import datetime, timezone
+import logging
+import json
+import uuid
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Literal
+
 from fastapi import Depends, FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select, func
-from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+
 from .config import settings
-from .db import SessionLocal, init_schema
-from .models import User, BotSetting, PhotoReview, Payment, BroadcastJob, ChatAudit, AdminAudit
+from .database import connect, transaction
 from .redis_store import RuntimeStore
+from .repositories.settings import SettingsRepository
+from .repositories.users import UserRepository
 from .security import require_admin, require_payment_secret
 
+log = logging.getLogger(__name__)
 store: RuntimeStore | None = None
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global store
-    if settings.app_env != "production": init_schema()
-    store = RuntimeStore.from_url()
+    candidate = None
+    try:
+        candidate = RuntimeStore.from_url()
+        await candidate.ping()
+        store = candidate
+    except Exception:
+        log.exception("Redis unavailable; API will use durable SQLite operations only")
+        store = None
+        if candidate:
+            try:
+                await candidate.close()
+            except Exception:
+                log.exception("Failed to close unavailable Redis client")
     try:
         yield
     finally:
-        if store: await store.close()
+        if store:
+            await store.close()
+            store = None
 
-app = FastAPI(title="Anonymous Chat Bot Admin API", version="1.0.0", docs_url="/docs", lifespan=lifespan)
+
+app = FastAPI(title="Chatjoo Admin API", version="2.0.0", docs_url="/docs", lifespan=lifespan)
+
 
 def db_session():
-    db = SessionLocal()
-    try: yield db
-    finally: db.close()
+    connection = connect()
+    try:
+        yield connection
+    finally:
+        if connection.in_transaction:
+            connection.rollback()
+        connection.close()
 
-class SettingInput(BaseModel): value: str = Field(max_length=4000)
-class PhotoDecision(BaseModel): decision: Literal["approved", "rejected"]; note: str = Field(default="", max_length=500)
-class BroadcastInput(BaseModel): source_chat_id: int; source_message_id: int; mode: Literal["copy", "forward"] = "copy"
-class PaymentEvent(BaseModel): provider: str = Field(max_length=32); provider_txn_id: str = Field(min_length=1, max_length=160); user_id: int; amount: int = Field(gt=0); currency: str = "IRR"; product_code: str = ""; status: Literal["confirmed", "failed"]
-class ChatAccessInput(BaseModel): chat_id: str = Field(min_length=1, max_length=100); reason: str = Field(min_length=3, max_length=500); access_mode: Literal["reported", "mutual_consent"]; granted_by: int | None = None
+
+class SettingInput(BaseModel):
+    value: str = Field(max_length=4000)
+
+
+class PhotoDecision(BaseModel):
+    decision: Literal["approved", "rejected"]
+    note: str = Field(default="", max_length=500)
+
+
+class BroadcastInput(BaseModel):
+    source_chat_id: int
+    source_message_id: int
+    mode: Literal["copy", "forward"] = "copy"
+
+
+class PaymentEvent(BaseModel):
+    provider: str = Field(min_length=1, max_length=32)
+    provider_txn_id: str = Field(min_length=1, max_length=160)
+    user_id: int
+    amount: int = Field(gt=0)
+    currency: str = Field(default="IRR", min_length=1, max_length=8)
+    product_code: str = Field(default="", max_length=80)
+    status: Literal["confirmed", "failed"]
+
+
+class ChatAccessInput(BaseModel):
+    chat_id: str = Field(min_length=1, max_length=100)
+    reason: str = Field(min_length=3, max_length=500)
+    access_mode: Literal["reported", "mutual_consent"]
+    granted_by: int | None = None
+
+
+async def require_admin_request(token: str = Depends(require_admin)):
+    if store:
+        try:
+            if not await store.allow_rate(settings.admin_actor_id, "admin_api", 120, 60):
+                raise HTTPException(429, "Rate limit exceeded")
+        except HTTPException:
+            raise
+        except Exception:
+            log.exception("Redis rate limiting unavailable; allowing authenticated admin request")
+    return token
+
+
+async def require_payment_request(_: None = Depends(require_payment_secret)):
+    if store:
+        try:
+            if not await store.allow_rate("payment", "internal_api", 120, 60):
+                raise HTTPException(429, "Rate limit exceeded")
+        except HTTPException:
+            raise
+        except Exception:
+            log.exception("Redis rate limiting unavailable; allowing authenticated payment request")
+
 
 @app.get("/health")
-def health(): return {"status":"ok"}
+def health():
+    return {"status": "ok"}
 
-@app.get("/admin/overview", dependencies=[Depends(require_admin)])
-def overview(db: Session = Depends(db_session)):
-    return {"users": db.scalar(select(func.count()).select_from(User)) or 0,
-            "blocked_users": db.scalar(select(func.count()).select_from(User).where(User.is_blocked.is_(True))) or 0,
-            "pending_photos": db.scalar(select(func.count()).select_from(PhotoReview).where(PhotoReview.status=="pending")) or 0,
-            "confirmed_payments": db.scalar(select(func.count()).select_from(Payment).where(Payment.status=="confirmed")) or 0,
-            "queued_broadcasts": db.scalar(select(func.count()).select_from(BroadcastJob).where(BroadcastJob.status=="queued")) or 0}
 
-@app.get("/admin/users", dependencies=[Depends(require_admin)])
-def users(q: str = "", limit: int = 50, db: Session = Depends(db_session)):
-    limit = max(1, min(limit, 200))
-    stmt = select(User).order_by(User.created_at.desc()).limit(limit)
-    if q.isdigit(): stmt = select(User).where(User.user_id == int(q)).limit(limit)
-    rows = db.scalars(stmt).all()
-    return [{"user_id":u.user_id,"username":u.username,"display_name":u.display_name,"gender":u.gender,"age":u.age,"city":u.city,"coins":u.coins,"is_blocked":u.is_blocked,"photo_status":u.photo_status} for u in rows]
+@app.get("/admin/overview", dependencies=[Depends(require_admin_request)])
+def overview(db=Depends(db_session)):
+    count = lambda table, where="1=1": db.execute(f"SELECT COUNT(*) FROM {table} WHERE {where}").fetchone()[0]
+    return {
+        "users": count("users"),
+        "blocked_users": count("users", "is_blocked=1"),
+        "pending_photos": count("photo_reviews", "status='pending'"),
+        "confirmed_payments": count("payment_orders", "status='confirmed'"),
+        "queued_broadcasts": count("broadcast_jobs", "status='queued'"),
+    }
 
-@app.put("/admin/settings/{key}", dependencies=[Depends(require_admin)])
-def set_setting(key: str, payload: SettingInput, db: Session = Depends(db_session)):
-    if not key.replace("_", "").isalnum() or len(key)>100: raise HTTPException(400,"Invalid setting key")
-    row = db.get(BotSetting, key)
-    if row is None: row = BotSetting(key=key, value=payload.value); db.add(row)
-    else: row.value = payload.value
-    db.commit(); return {"key":key,"value":row.value}
 
-@app.get("/admin/settings", dependencies=[Depends(require_admin)])
-def get_settings(db: Session = Depends(db_session)):
-    return {r.key:r.value for r in db.scalars(select(BotSetting)).all()}
+@app.get("/admin/users", dependencies=[Depends(require_admin_request)])
+def users(q: str = "", limit: int = 50, db=Depends(db_session)):
+    rows = UserRepository(db).list(q, limit)
+    return [
+        {
+            "user_id": row["user_id"], "username": row["username"],
+            "display_name": row["display_name"] or row["first_name"], "gender": row["gender"],
+            "age": row["age"], "city": row["city"], "coins": row["coins"],
+            "is_blocked": bool(row["is_blocked"]), "photo_status": row["photo_status"],
+        }
+        for row in rows
+    ]
 
-@app.get("/admin/photos/pending", dependencies=[Depends(require_admin)])
-def pending_photos(db: Session = Depends(db_session)):
-    return [{"id":p.id,"user_id":p.user_id,"file_id":p.file_id,"created_at":p.created_at.isoformat()} for p in db.scalars(select(PhotoReview).where(PhotoReview.status=="pending").order_by(PhotoReview.created_at).limit(200)).all()]
 
-@app.post("/admin/photos/{review_id}/decision", dependencies=[Depends(require_admin)])
-def decide_photo(review_id: int, payload: PhotoDecision, db: Session = Depends(db_session)):
-    p = db.get(PhotoReview, review_id)
-    if not p or p.status != "pending": raise HTTPException(404,"Pending review not found")
-    p.status=payload.decision; admin_id=settings.admin_actor_id
-    p.reviewer_id=admin_id; p.review_note=payload.note; p.reviewed_at=datetime.now(timezone.utc)
-    if payload.decision == "approved":
-        u=db.get(User,p.user_id)
-        if u: u.photo_file_id=p.file_id; u.photo_status="approved"
-    else:
-        u=db.get(User,p.user_id)
-        if u: u.photo_status="rejected"
-    db.add(AdminAudit(admin_id=admin_id,action=f"photo_{payload.decision}",target=str(p.user_id),detail=payload.note))
-    db.commit(); return {"status":p.status,"user_id":p.user_id}
+@app.put("/admin/settings/{key}", dependencies=[Depends(require_admin_request)])
+def set_setting(key: str, payload: SettingInput, db=Depends(db_session)):
+    if not key.replace("_", "").isalnum() or len(key) > 100:
+        raise HTTPException(400, "Invalid setting key")
+    with transaction(db):
+        SettingsRepository(db).set(key, payload.value)
+    return {"key": key, "value": payload.value}
 
-@app.post("/internal/payments/event", dependencies=[Depends(require_payment_secret)])
-def payment_event(payload: PaymentEvent, db: Session = Depends(db_session)):
-    existing=db.scalar(select(Payment).where(Payment.provider_txn_id==payload.provider_txn_id))
-    if existing:
-        if existing.status == "confirmed": return {"status":"already_processed"}
-        existing.status=payload.status; existing.confirmed_at=datetime.now(timezone.utc) if payload.status=="confirmed" else None
-        db.commit(); return {"status":existing.status}
-    p=Payment(provider=payload.provider,provider_txn_id=payload.provider_txn_id,user_id=payload.user_id,amount=payload.amount,currency=payload.currency,product_code=payload.product_code,status=payload.status,confirmed_at=datetime.now(timezone.utc) if payload.status=="confirmed" else None)
-    db.add(p)
-    try: db.commit()
-    except IntegrityError: db.rollback(); return {"status":"already_processed"}
-    return {"status":p.status,"payment_id":p.id}
 
-@app.get("/admin/payments", dependencies=[Depends(require_admin)])
-def payments(limit: int=100, db: Session=Depends(db_session)):
-    limit=max(1,min(limit,500)); rows=db.scalars(select(Payment).order_by(Payment.created_at.desc()).limit(limit)).all()
-    return [{"id":p.id,"user_id":p.user_id,"provider":p.provider,"transaction":p.provider_txn_id,"amount":p.amount,"currency":p.currency,"status":p.status,"product":p.product_code} for p in rows]
+@app.get("/admin/settings", dependencies=[Depends(require_admin_request)])
+def get_settings(db=Depends(db_session)):
+    return SettingsRepository(db).all()
 
-@app.post("/admin/broadcasts", dependencies=[Depends(require_admin)])
-async def create_broadcast(payload: BroadcastInput, db: Session=Depends(db_session)):
-    admin_id=settings.admin_actor_id
-    job=BroadcastJob(admin_id=admin_id,source_chat_id=payload.source_chat_id,source_message_id=payload.source_message_id,mode=payload.mode)
-    db.add(job); db.commit(); db.refresh(job)
-    if store: await store.enqueue_broadcast(job.id)
-    db.add(AdminAudit(admin_id=admin_id,action="broadcast_queued",target=str(job.id),detail=payload.mode)); db.commit()
-    return {"job_id":job.id,"status":"queued"}
 
-@app.post("/admin/chats/access", dependencies=[Depends(require_admin)])
-def grant_chat_access(payload: ChatAccessInput, db: Session=Depends(db_session)):
-    admin_id=settings.admin_actor_id
-    if payload.access_mode=="mutual_consent" and not payload.granted_by: raise HTTPException(400,"Mutual consent evidence is required")
-    row=ChatAudit(chat_id=payload.chat_id,requester_id=admin_id,reason=payload.reason,access_mode=payload.access_mode,granted_by=payload.granted_by)
-    db.add(row); db.add(AdminAudit(admin_id=admin_id,action="chat_access_recorded",target=payload.chat_id,detail=payload.access_mode)); db.commit()
-    return {"id":row.id,"access_mode":row.access_mode}
+@app.get("/admin/photos/pending", dependencies=[Depends(require_admin_request)])
+def pending_photos(db=Depends(db_session)):
+    rows = db.execute(
+        "SELECT id,user_id,file_id,created_at FROM photo_reviews WHERE status='pending' ORDER BY created_at LIMIT 200"
+    ).fetchall()
+    return [dict(row) for row in rows]
 
-@app.get("/admin/chats/access", dependencies=[Depends(require_admin)])
-def chat_access(db: Session=Depends(db_session)):
-    rows=db.scalars(select(ChatAudit).order_by(ChatAudit.created_at.desc()).limit(200)).all()
-    return [{"id":r.id,"chat_id":r.chat_id,"requester_id":r.requester_id,"reason":r.reason,"access_mode":r.access_mode,"granted_by":r.granted_by} for r in rows]
+
+@app.post("/admin/photos/{review_id}/decision", dependencies=[Depends(require_admin_request)])
+def decide_photo(review_id: int, payload: PhotoDecision, db=Depends(db_session)):
+    admin_id = settings.admin_actor_id
+    with transaction(db):
+        photo = db.execute("SELECT * FROM photo_reviews WHERE id=? AND status='pending'", (review_id,)).fetchone()
+        if not photo:
+            raise HTTPException(404, "Pending review not found")
+        now = int(datetime.now(timezone.utc).timestamp())
+        result = db.execute(
+            "UPDATE photo_reviews SET status=?,reviewer_id=?,review_note=?,reviewed_at=? "
+            "WHERE id=? AND status='pending'",
+            (payload.decision, admin_id, payload.note, now, review_id),
+        )
+        if result.rowcount != 1:
+            raise HTTPException(409, "Photo review was already decided")
+        if payload.decision == "approved":
+            db.execute("UPDATE users SET photo_file_id=?,photo_status='approved' WHERE user_id=?", (photo["file_id"], photo["user_id"]))
+        else:
+            db.execute("UPDATE users SET photo_status='rejected' WHERE user_id=?", (photo["user_id"],))
+        db.execute(
+            "INSERT INTO admin_audit(admin_id,action,target,detail) VALUES(?,?,?,?)",
+            (admin_id, f"photo_{payload.decision}", str(photo["user_id"]), payload.note),
+        )
+    return {"status": payload.decision, "user_id": photo["user_id"]}
+
+
+@app.post("/internal/payments/event", dependencies=[Depends(require_payment_request)])
+def payment_event(payload: PaymentEvent, db=Depends(db_session)):
+    idempotency_key = json.dumps([payload.provider, payload.provider_txn_id], separators=(",", ":"))
+    with transaction(db):
+        existing = db.execute("SELECT * FROM payment_orders WHERE idempotency_key=?", (idempotency_key,)).fetchone()
+        if existing:
+            identity = (existing["provider"], existing["user_id"], existing["amount"], existing["currency"], existing["product_code"])
+            incoming = (payload.provider, payload.user_id, payload.amount, payload.currency, payload.product_code)
+            if identity != incoming:
+                raise HTTPException(409, "Payment event conflicts with the recorded transaction")
+            event_exists = db.execute(
+                "SELECT 1 FROM payment_events WHERE provider=? AND provider_event_id=?",
+                (payload.provider, payload.provider_txn_id),
+            ).fetchone()
+            if event_exists:
+                return {"status": "already_processed"}
+            if existing["status"] != "pending":
+                raise HTTPException(409, "Payment is in a terminal state")
+            db.execute("UPDATE payment_orders SET status=?,updated_at=? WHERE id=? AND status='pending'",
+                       (payload.status, int(datetime.now(timezone.utc).timestamp()), existing["id"]))
+            order_id = existing["id"]
+        else:
+            order_id = str(uuid.uuid4())
+            db.execute(
+                "INSERT INTO payment_orders(id,user_id,provider,product_code,amount,currency,status,idempotency_key) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (order_id, payload.user_id, payload.provider, payload.product_code, payload.amount,
+                 payload.currency, payload.status, idempotency_key),
+            )
+        db.execute(
+            "INSERT INTO payment_events(order_id,provider,provider_event_id,payload) VALUES(?,?,?,?)",
+            (order_id, payload.provider, payload.provider_txn_id,
+             json.dumps(payload.model_dump(), sort_keys=True, separators=(",", ":"))),
+        )
+    return {"status": payload.status, "payment_id": order_id}
+
+
+@app.get("/admin/payments", dependencies=[Depends(require_admin_request)])
+def payments(limit: int = 100, db=Depends(db_session)):
+    rows = db.execute(
+        "SELECT id,user_id,provider,amount,currency,status,product_code,created_at "
+        "FROM payment_orders ORDER BY created_at DESC LIMIT ?", (max(1, min(limit, 500)),)
+    ).fetchall()
+    results = []
+    for row in rows:
+        event = db.execute("SELECT provider_event_id FROM payment_events WHERE order_id=? ORDER BY id DESC LIMIT 1", (row["id"],)).fetchone()
+        results.append({**dict(row), "transaction": event["provider_event_id"] if event else None, "product": row["product_code"]})
+    return results
+
+
+@app.post("/admin/broadcasts", dependencies=[Depends(require_admin_request)])
+async def create_broadcast(payload: BroadcastInput, db=Depends(db_session)):
+    admin_id = settings.admin_actor_id
+    with transaction(db):
+        db.execute(
+            "INSERT INTO broadcast_jobs(admin_id,source_chat_id,source_message_id,mode) VALUES(?,?,?,?)",
+            (admin_id, payload.source_chat_id, payload.source_message_id, payload.mode),
+        )
+        job_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        db.execute("INSERT INTO admin_audit(admin_id,action,target,detail) VALUES(?,?,?,?)",
+                   (admin_id, "broadcast_queued", str(job_id), payload.mode))
+    if store:
+        try:
+            await store.enqueue_broadcast(job_id)
+        except Exception:
+            log.exception("Broadcast %s is persisted in SQLite but Redis notification failed", job_id)
+    return {"job_id": job_id, "status": "queued"}
+
+
+@app.post("/admin/chats/access", dependencies=[Depends(require_admin_request)])
+def grant_chat_access(payload: ChatAccessInput, db=Depends(db_session)):
+    admin_id = settings.admin_actor_id
+    if payload.access_mode == "mutual_consent" and not payload.granted_by:
+        raise HTTPException(400, "Mutual consent evidence is required")
+    with transaction(db):
+        db.execute(
+            "INSERT INTO chat_audit(chat_id,requester_id,reason,access_mode,granted_by) VALUES(?,?,?,?,?)",
+            (payload.chat_id, admin_id, payload.reason, payload.access_mode, payload.granted_by),
+        )
+        audit_id = db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        db.execute("INSERT INTO admin_audit(admin_id,action,target,detail) VALUES(?,?,?,?)",
+                   (admin_id, "chat_access_recorded", payload.chat_id, payload.access_mode))
+    return {"id": audit_id, "access_mode": payload.access_mode}
+
+
+@app.get("/admin/chats/access", dependencies=[Depends(require_admin_request)])
+def chat_access(db=Depends(db_session)):
+    rows = db.execute(
+        "SELECT id,chat_id,requester_id,reason,access_mode,granted_by FROM chat_audit ORDER BY created_at DESC LIMIT 200"
+    ).fetchall()
+    return [dict(row) for row in rows]

@@ -1,30 +1,27 @@
-# بسته توسعه MeloGap — مرحله زیرساخت و مدیریت
+# Chatjoo — استقرار SQLite و Redis
 
-این بسته شامل سورس فعلی `bot.py` به‌همراه زیرساخت اولیه PostgreSQL، Redis و Admin API است. **این هنوز ادغام کامل handlerهای قدیمی ربات با سرویس جدید نیست**؛ فایل اصلی ربات در این مرحله بدون تغییر نگه داشته شده تا منطق فعلی ناخواسته خراب نشود.
+ربات تلگرام و Admin API از یک فایل SQLite و یک لایه اتصال/repository مشترک استفاده می‌کنند. SQLite تنها مرجع دائمی کاربران، روابط، موجودی سکه، تنظیمات، پرداخت‌ها، moderation و audit است. Redis فقط برای حضور، صف و جفت‌سازی موقت، قفل، cache، محدودسازی نرخ و اعلان موقت jobهاست.
 
-## امکاناتی که در این مرحله پیاده‌سازی شده‌اند
-- مدل‌های دائمی PostgreSQL برای کاربران، تنظیمات، صف تأیید عکس، پرداخت‌ها، ارسال همگانی و ثبت دسترسی مدیریتی به چت.
-- Redis برای صف جستجو، وضعیت چت، قفل عملیات و صف ارسال همگانی.
-- API مدیریت دارای Bearer token برای آمار، کاربران، تنظیمات، تأیید عکس، مشاهده پرداخت‌ها، ثبت job پیام همگانی و ثبت دسترسی مجاز به سوابق چت.
-- ثبت پرداخت با شناسه یکتای تراکنش و جلوگیری از ثبت تکراری در سطح جدول.
-- Docker Compose برای PostgreSQL و Redis با رمز عبور اجباری.
+## راه‌اندازی
 
-## اجرا
-1. فایل `.env.example` را به `.env` کپی کن.
-2. مقادیر `POSTGRES_PASSWORD` و `REDIS_PASSWORD` را نیز به `.env` اضافه کن؛ رمزهای قوی و تصادفی انتخاب کن.
-3. `ADMIN_API_TOKEN` و `PAYMENT_WEBHOOK_SECRET` باید حداقل ۳۲ کاراکتر تصادفی باشند.
-4. اجرا: `docker compose up -d --build`
-5. API docs: `http://SERVER:8088/docs`
-6. برای درخواست‌های مدیریتی هدر `Authorization: Bearer <ADMIN_API_TOKEN>` بفرست.
+1. `.env.example` را به `.env` کپی و مقادیر محرمانه را با مقادیر قوی جایگزین کن. برای استفاده از Compose، `BOT_TOKEN`، `ADMIN_API_TOKEN` و `REDIS_PASSWORD` را تنظیم کن.
+2. قبل از ارتقای فایل SQLite قدیمی، مراحل [راهنمای migration](SQLITE_MIGRATION_GUIDE.md) را اجرا کن. دیتابیس موجود بدون مسیر backup محافظت‌شده migrate نمی‌شود.
+3. اجرا: `docker compose up -d --build`
+4. API محلی روی `http://127.0.0.1:8088` در دسترس است؛ برای انتشار بیرونی TLS و reverse proxy لازم است.
+5. وضعیت log و سرویس‌ها: `docker compose ps` و `docker compose logs admin_api bot migrate`.
 
-در شروع کانتینر، `app.init_db` فقط جدول‌های مفقود را ایجاد می‌کند؛ برای تغییرات ساختاری بعدی باید migration نسخه‌بندی‌شده (مانند Alembic) اضافه شود.
+هر دو سرویس `bot` و `admin_api` فایل `/data/chatjoo.sqlite3` را از volume مشترک `chatjoo_data` باز می‌کنند. سرویس یک‌باره `migrate` پیش از شروع آن‌ها migration را اعمال می‌کند. در اجرای مستقیم، ابتدا `python -m app.init_db` و سپس `python bot.py` یا `uvicorn app.api:app` اجرا شود.
 
-## محدودیت‌های صریح این نسخه
-- `bot.py` فعلی هنوز از SQLite و stateهای RAM استفاده می‌کند. مهاجرت کامل همه توابع آن به PostgreSQL/Redis در این بسته انجام نشده است.
-- ارسال واقعی عکس به کانال، ارسال گزارش پرداخت به کانال و worker ارسال همگانی هنوز به handlerهای Telegram متصل نشده‌اند.
-- API صف پیام همگانی را ایجاد و در Redis قرار می‌دهد، اما worker ارسال تلگرام هنوز لازم است.
-- برای درگاه بانکی، endpoint داخلی فقط رویداد تأییدشده را ثبت می‌کند؛ اعتبارسنجی امضای اختصاصی درگاه باید طبق مستندات همان درگاه به adapter پرداخت اضافه شود.
-- مشاهده پیام‌های چت به شنود مخفیانه تبدیل نمی‌شود؛ دسترسی باید در چارچوب گزارش تخلف یا رضایت روشن طرفین باشد و audit شود.
+## نگهداری داده
+
+- فایل SQLite را با `sqlite3.Connection.backup()` یا روش سازگار با WAL پشتیبان بگیر؛ فایل اصلی، `-wal` و `-shm` را هنگام اجرای برنامه با کپی ساده جابه‌جا نکن.
+- مسیر پیش‌فرض توسعه مطلق است و به `data/chatjoo.sqlite3` در ریشه پروژه resolve می‌شود. در Docker مقدار `CHATJOO_DATABASE_PATH=/data/chatjoo.sqlite3` است.
+- برای backup، restore و ارتقای schema به `SQLITE_MIGRATION_GUIDE.md` مراجعه کن.
+- volume قدیمی PostgreSQL با نام `chatjoo_postgres_data` حفظ شده و در profile اختیاری `legacy-preserve` قرار دارد؛ در معماری عادی استفاده نمی‌شود. آن را حذف نکن.
+- Redis volume قدیمی `chatjoo_redis_data` نیز نگه‌داری می‌شود. از `docker compose down -v` استفاده نکن.
 
 ## تست
-`pip install -r requirements.txt` سپس `pytest -q`.
+
+تست‌های ایزوله و بدون نیاز به دیتابیس/Redis سرویس‌شده: `python -m unittest discover -s tests -v`. تست‌ها از فایل‌های موقت استفاده می‌کنند.
+
+محدودیت‌های عملیاتی و رفتار Redis در زمان قطعی در `SQLITE_ARCHITECTURE.md` و `REDIS_RUNTIME_DESIGN.md` ثبت شده‌اند.

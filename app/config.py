@@ -1,9 +1,10 @@
 import os
 from dataclasses import dataclass
+from .database import database_path
 
 @dataclass(frozen=True)
 class Settings:
-    database_url: str = os.getenv('DATABASE_URL', 'postgresql+psycopg://anonbot:CHANGE_ME@localhost:5432/anonbot')
+    database_path: str = str(database_path())
     redis_url: str = os.getenv('REDIS_URL', 'redis://localhost:6379/0')
     admin_api_token: str = os.getenv('ADMIN_API_TOKEN', '')
     payment_webhook_secret: str = os.getenv('PAYMENT_WEBHOOK_SECRET', '')

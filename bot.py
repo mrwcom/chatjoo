@@ -40,7 +40,11 @@ import string
 import sqlite3
 import logging
 import math
+import uuid
 from datetime import datetime, timedelta
+
+from app.database import connect, database_path, initialize_database, transaction
+from app.repositories.users import UserRepository
 
 from telegram import (
     Update,
@@ -77,7 +81,7 @@ REQUIRED_CHANNELS = [
 # STUB payment gateway — do NOT put the original bot's real gateway link here.
 PAYMENT_GATEWAY_URL = os.environ.get("PAYMENT_GATEWAY_URL", "https://example.com/payment-gateway-placeholder")
 SUPPORT_USERNAME = "@melogapSupport"
-DB_PATH = os.environ.get("DB_PATH", os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.db"))
+DB_PATH = str(database_path())
 
 # /Exempt — observed discrepancy (see module docstring):
 EXEMPT_PRICE_DISPLAY = 15000   # advertised in the /Exempt system text (Toman)
@@ -499,68 +503,14 @@ HELP_TEXTS = {
 # DATABASE (SQLite)
 # ============================================================================
 def db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return connect(DB_PATH)
 
 def init_db():
-    conn = db()
-    conn.executescript("""
-    CREATE TABLE IF NOT EXISTS users (
-        user_id INTEGER PRIMARY KEY,
-        code TEXT UNIQUE,
-        first_name TEXT DEFAULT '',
-        username TEXT DEFAULT '',
-        gender TEXT DEFAULT '',
-        age INTEGER DEFAULT 0,
-        province TEXT DEFAULT '',
-        city TEXT DEFAULT '',
-        coins INTEGER DEFAULT 0,
-        lat REAL, lon REAL,
-        photo_file_id TEXT DEFAULT '',
-        is_exempt INTEGER DEFAULT 0,
-        exempt_until INTEGER DEFAULT 0,
-        silent_mode TEXT DEFAULT 'off',       -- off | 30m | 1h | always
-        silent_until INTEGER DEFAULT 0,
-        like_enabled INTEGER DEFAULT 1,
-        alarm_profile_view INTEGER DEFAULT 0,
-        alarm_like INTEGER DEFAULT 0,
-        chat_filter INTEGER DEFAULT 0,
-        inviter_id INTEGER DEFAULT 0,
-        referral_entry_paid INTEGER DEFAULT 0,
-        referral_complete_paid INTEGER DEFAULT 0,
-        invite_count INTEGER DEFAULT 0,
-        profile_complete INTEGER DEFAULT 0,
-        last_seen INTEGER DEFAULT 0,
-        created_at INTEGER DEFAULT 0
-    );
-    CREATE TABLE IF NOT EXISTS contacts (
-        owner_id INTEGER, target_id INTEGER, created_at INTEGER,
-        PRIMARY KEY (owner_id, target_id)
-    );
-    CREATE TABLE IF NOT EXISTS likes (
-        from_id INTEGER, to_id INTEGER, created_at INTEGER,
-        PRIMARY KEY (from_id, to_id)
-    );
-    CREATE TABLE IF NOT EXISTS blocks (
-        owner_id INTEGER, target_id INTEGER, created_at INTEGER,
-        PRIMARY KEY (owner_id, target_id)
-    );
-    CREATE TABLE IF NOT EXISTS watches (
-        watcher_id INTEGER, target_id INTEGER, kind TEXT,  -- online | chatend
-        expires_at INTEGER, created_at INTEGER,
-        PRIMARY KEY (watcher_id, target_id, kind)
-    );
-    CREATE TABLE IF NOT EXISTS relay (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        sender_id INTEGER, partner_id INTEGER,
-        partner_msg_id INTEGER, created_at INTEGER
-    );
-    CREATE TABLE IF NOT EXISTS chats_done (
-        user_id INTEGER, partner_id INTEGER, created_at INTEGER
-    );
-    """)
-    conn.commit(); conn.close()
+    return initialize_database(DB_PATH)
+
+
+def runtime_store(context):
+    return context.application.bot_data.get("runtime_store")
 
 def gen_code(conn):
     chars = string.ascii_letters + string.digits
@@ -571,7 +521,7 @@ def gen_code(conn):
 
 def get_user(user_id):
     conn = db()
-    row = conn.execute("SELECT * FROM users WHERE user_id=?", (user_id,)).fetchone()
+    row = UserRepository(conn).get(user_id)
     conn.close()
     return dict(row) if row else None
 
@@ -584,10 +534,7 @@ def get_user_by_code(code):
 def create_user(user_id, first_name, username, inviter_id=0):
     conn = db()
     code = gen_code(conn)
-    conn.execute(
-        "INSERT OR IGNORE INTO users (user_id, code, first_name, username, inviter_id, last_seen, created_at) VALUES (?,?,?,?,?,?,?)",
-        (user_id, code, first_name or "", username or "", inviter_id, int(time.time()), int(time.time())),
-    )
+    UserRepository(conn).create(user_id, code, first_name, username, inviter_id)
     conn.commit(); conn.close()
     return get_user(user_id)
 
@@ -595,17 +542,34 @@ def update_user(user_id, **fields):
     if not fields:
         return
     conn = db()
-    cols = ", ".join(f"{k}=?" for k in fields)
-    conn.execute(f"UPDATE users SET {cols} WHERE user_id=?", (*fields.values(), user_id))
+    UserRepository(conn).update(user_id, **fields)
     conn.commit(); conn.close()
 
 def add_coins(user_id, amount):
     conn = db()
-    conn.execute("UPDATE users SET coins = coins + ? WHERE user_id=?", (amount, user_id))
-    conn.commit()
-    row = conn.execute("SELECT coins FROM users WHERE user_id=?", (user_id,)).fetchone()
-    conn.close()
+    try:
+        with transaction(conn):
+            repo = UserRepository(conn)
+            if amount:
+                repo.adjust_balance(user_id, amount)
+                conn.execute(
+                    "INSERT INTO coin_transactions(user_id,amount,reason,idempotency_key) VALUES(?,?,?,?)",
+                    (user_id, amount, "bot_adjustment", str(uuid.uuid4())),
+                )
+            row = conn.execute("SELECT coins FROM users WHERE user_id=?", (user_id,)).fetchone()
+    finally:
+        conn.close()
     return row["coins"] if row else 0
+
+
+def get_setting(key, default=None):
+    from app.repositories.settings import SettingsRepository
+
+    conn = db()
+    try:
+        return SettingsRepository(conn).get(key, default)
+    finally:
+        conn.close()
 
 def touch(user_id):
     update_user(user_id, last_seen=int(time.time()))
@@ -947,8 +911,7 @@ def criteria_match(a_id, b_id, kind):
     if not a or not b:
         return False
     conn = db()
-    blocked = conn.execute("SELECT 1 FROM blocks WHERE (owner_id=? AND target_id=?) OR (owner_id=? AND target_id=?)",
-                           (a_id, b_id, b_id, a_id)).fetchone()
+    blocked = UserRepository(conn).is_blocked_between(a_id, b_id)
     conn.close()
     if blocked:
         return False
@@ -968,11 +931,7 @@ def try_match(user_id, kind):
         other = entry["user_id"]
         if other == user_id or other in partners:
             continue
-        # the other user's requested kind must also accept this user (random = any)
-        if entry["kind"] in ("girl", "boy", "sameage", "nearby") and not criteria_match(other, user_id, entry["kind"]):
-            if not criteria_match(user_id, other, kind):
-                continue
-        elif not criteria_match(user_id, other, kind):
+        if not criteria_match(user_id, other, kind) or not criteria_match(other, user_id, entry["kind"]):
             continue
         search_queue.remove(entry)
         return other
@@ -983,7 +942,16 @@ CHAT_KB = InlineKeyboardMarkup([
     [gbtn("🔔 وقتی چتش تموم شد خبرم کن (۱ سکه)", "chat:notify_end")],
 ])
 
-async def connect_partners(context, a_id, b_id):
+async def connect_partners(context, a_id, b_id, session_id=None):
+    store = runtime_store(context)
+    if store:
+        try:
+            session_id = session_id or await store.set_active_chat(a_id, b_id)
+            if not session_id:
+                return False
+        except Exception:
+            log.exception("Redis pairing unavailable")
+            return False
     partners[a_id] = b_id
     partners[b_id] = a_id
     for uid in (a_id, b_id):
@@ -991,10 +959,18 @@ async def connect_partners(context, a_id, b_id):
             await context.bot.send_message(uid, "✅ وصل شدی! الان داری با یک ناشناس چت می‌کنی.\nهر پیامی بفرستی براش ارسال می‌شه. برای تموم کردن چت «❌ پایان چت» رو بزن.\n🗑 با نوشتن deletall یا «حذف همه» پیام‌های خودت پاک می‌شن.", reply_markup=CHAT_KB)
         except Exception:
             pass
+    return True
 
 async def end_chat(context, user_id, notify=True, reason=""):
     partner_id = partners.pop(user_id, None)
     if partner_id:
+        store = runtime_store(context)
+        if store:
+            try:
+                await store.end_chat(user_id, partner_id)
+            except Exception:
+                log.exception("Redis chat cleanup failed")
+                context.application.bot_data["runtime_store"] = None
         partners.pop(partner_id, None)
         conn = db()
         conn.execute("INSERT INTO chats_done (user_id, partner_id, created_at) VALUES (?,?,?)", (user_id, partner_id, int(time.time())))
@@ -1028,12 +1004,70 @@ async def start_search(update, context, user_id, kind, cost=0):
         if u["coins"] < cost:
             await update.effective_message.reply_text(f"💰 سکه کافی نداری! این جستجو {cost} سکه هزینه داره. موجودی تو: {u['coins']} سکه\nاز /credit سکه بگیر.")
             return
+    store = runtime_store(context)
+    if store:
+        try:
+            if not await store.allow_rate(user_id, "search", 5, 60):
+                await update.effective_message.reply_text("⏳ کمی صبر کن و دوباره جستجو کن.")
+                return
+            await store.touch_presence(user_id)
+            if not await store.enqueue_search(user_id, {"kind": kind, "cost": cost}):
+                await update.effective_message.reply_text("الان در یک چت فعالی. چت فعلی را پایان بده.")
+                return
+            for other, criteria in await store.search_candidates(user_id):
+                if not criteria_match(user_id, other, kind):
+                    continue
+                if not criteria_match(other, user_id, criteria.get("kind", "random")):
+                    continue
+                session_id = await store.pair_searches(user_id, other)
+                if not session_id:
+                    continue
+                await store.touch_presence(other)
+                conn = db()
+                try:
+                    UserRepository(conn).charge_search_pair(
+                        user_id, cost, other, int(criteria.get("cost", 0)), session_id
+                    )
+                except ValueError:
+                    await store.end_chat(user_id, other, session_id)
+                    await store.enqueue_search(user_id, {"kind": kind, "cost": cost})
+                    await store.enqueue_search(other, criteria)
+                    await update.effective_message.reply_text("💰 موجودی سکه یکی از کاربران کافی نیست؛ دوباره جستجو کن.")
+                    return
+                except Exception:
+                    await store.end_chat(user_id, other, session_id)
+                    raise
+                finally:
+                    conn.close()
+                search_queue[:] = [e for e in search_queue if e["user_id"] not in (user_id, other)]
+                if not await connect_partners(context, user_id, other, session_id=session_id):
+                    await update.effective_message.reply_text("⚠️ اتصال جستجو ناپایدار است؛ دوباره تلاش کن.")
+                return
+            kb = InlineKeyboardMarkup([[dbtn("❌ لغو جستجو", "search:cancel")]])
+            await update.effective_message.reply_text("🔍 در حال جستجو برای یک هم‌صحبت...\nبه محض پیدا شدن، وصلت می‌کنم. منتظر بمون ⏳", reply_markup=kb)
+            return
+        except Exception:
+            log.exception("Redis matchmaking unavailable")
+            await update.effective_message.reply_text("⚠️ جستجو موقتاً در دسترس نیست؛ دوباره تلاش کن.")
+            return
+    queued_entries = {entry["user_id"]: entry for entry in search_queue}
     other = try_match(user_id, kind)
     if other:
-        if cost:
-            add_coins(user_id, -cost)
-            # if the partner also queued a paid search, charge them symmetrically only if their kind was paid
-        await connect_partners(context, user_id, other)
+        queued = queued_entries[other]
+        session_id = str(uuid.uuid4())
+        conn = db()
+        try:
+            UserRepository(conn).charge_search_pair(
+                user_id, cost, other, int(queued.get("cost", 0)), session_id
+            )
+        except ValueError:
+            if queued:
+                search_queue.append(queued)
+            await update.effective_message.reply_text("💰 موجودی سکه یکی از کاربران کافی نیست؛ دوباره جستجو کن.")
+            return
+        finally:
+            conn.close()
+        await connect_partners(context, user_id, other, session_id=session_id)
     else:
         if not any(e["user_id"] == user_id for e in search_queue):
             search_queue.append({"user_id": user_id, "kind": kind, "cost": cost})
@@ -1143,6 +1177,15 @@ async def cmd_endchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     user_id = q.from_user.id
+    store = runtime_store(context)
+    if store:
+        try:
+            await store.touch_presence(user_id)
+            if q.data.startswith("edit:") and not await store.allow_rate(user_id, "profile", 10, 60):
+                await q.answer("⏳ لطفاً کمی بعد دوباره تلاش کن.", show_alert=True)
+                return
+        except Exception:
+            log.exception("Redis activity tracking unavailable")
     data = q.data or ""
     u = get_user(user_id) or create_user(user_id, q.from_user.first_name, q.from_user.username)
     touch(user_id)
@@ -1196,16 +1239,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.message.reply_text("📝 بعد از پرداخت موفق از درگاه، حذف حساب انجام می‌شه.\n(در این نسخه، درگاه پرداخت استاب است.)", reply_markup=kb)
         return
     if data == "delacc:confirm_stub":
-        await q.answer("حساب کاربری حذف شد.", show_alert=True)
-        conn = db()
-        conn.execute("DELETE FROM users WHERE user_id=?", (user_id,))
-        conn.execute("DELETE FROM contacts WHERE owner_id=? OR target_id=?", (user_id, user_id))
-        conn.commit(); conn.close()
-        clear_state(user_id)
-        try:
-            await q.message.edit_text("❌ حساب کاربری تو به طور کامل حذف شد. برای استفاده دوباره /start رو بزن.")
-        except Exception:
-            pass
+        await q.answer("پرداخت تاییدشده‌ای وجود ندارد؛ حساب حذف نشد.", show_alert=True)
+        await q.message.reply_text(
+            "⚠️ حذف حساب در حال حاضر غیرفعال است چون پرداخت این مسیر به درگاه متصل نیست. "
+            "اطلاعات مالی و سوابق حسابت حفظ شدند."
+        )
         return
     if data == "adv:delete":
         await q.answer()
@@ -1427,6 +1465,11 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         if kind == "cancel":
             search_queue[:] = [e for e in search_queue if e["user_id"] != user_id]
+            if store:
+                try:
+                    await store.cancel_search(user_id)
+                except Exception:
+                    log.exception("Redis search cancellation failed")
             await context.bot.send_message(user_id, "❌ جستجو لغو شد.", reply_markup=main_menu_kb())
             return
         cost = COST_SEARCH_GIRL if kind in ("girl", "boy") else 0
@@ -1594,7 +1637,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.message.edit_text("✅ درخواست چت قبول شد!")
             except Exception:
                 pass
-            await connect_partners(context, user_id, requester["user_id"])
+            if not await connect_partners(context, user_id, requester["user_id"]):
+                add_coins(requester["user_id"], COST_CHAT_REQUEST)
+                await context.bot.send_message(user_id, "⚠️ اتصال فعلاً ممکن نیست؛ درخواست‌دهنده را مسترد کردیم.")
             return
 
     # --- admin ---
@@ -1648,6 +1693,12 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not msg or not user:
         return
     user_id = user.id
+    store = runtime_store(context)
+    if store:
+        try:
+            await store.touch_presence(user_id)
+        except Exception:
+            log.exception("Redis presence refresh failed")
     u = get_user(user_id)
     if u is None:
         u = create_user(user_id, user.first_name, user.username)
@@ -1695,6 +1746,20 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(f"🗑 {deleted} پیامت از چت حذف شد.")
             return
         pid = partners[user_id]
+        if store:
+            try:
+                if not await store.active_session(user_id, pid):
+                    partners.pop(user_id, None)
+                    partners.pop(pid, None)
+                    await msg.reply_text("❌ نشست چت معتبر نیست؛ دوباره جستجو کن.", reply_markup=main_menu_kb())
+                    return
+                if not await store.allow_rate(user_id, "message", 30, 10):
+                    await msg.reply_text("⏳ سرعت ارسال پیام زیاد است.")
+                    return
+            except Exception:
+                log.exception("Redis chat validation unavailable; message relay denied")
+                await msg.reply_text("⚠️ ارتباط موقتاً در دسترس نیست. پیام ارسال نشد.")
+                return
         try:
             sent = await context.bot.copy_message(chat_id=pid, from_chat_id=msg.chat_id, message_id=msg.message_id)
             conn = db()
@@ -1890,6 +1955,22 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 # STARTUP / MAIN
 # ============================================================================
 async def post_init(app: Application):
+    store = None
+    try:
+        from app.redis_store import RuntimeStore
+
+        store = RuntimeStore.from_url()
+        await store.ping()
+        await store.clear_active_chats()
+        app.bot_data["runtime_store"] = store
+    except Exception:
+        log.exception("Redis unavailable; matchmaking will use process-local fallback")
+        app.bot_data["runtime_store"] = None
+        if store:
+            try:
+                await store.close()
+            except Exception:
+                log.exception("Failed to close unavailable Redis client")
     await app.bot.set_my_commands([
         BotCommand("start", "شروع"),
         BotCommand("link", "لینک ناشناس من"),
@@ -1901,11 +1982,17 @@ async def post_init(app: Application):
     ])
     log.info("MeloGap replica started as @%s", BOT_USERNAME)
 
+
+async def post_shutdown(app: Application):
+    store = app.bot_data.get("runtime_store")
+    if store:
+        await store.close()
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set — copy .env.example to .env and fill it in.")
     init_db()
-    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).build()
+    app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
