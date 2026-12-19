@@ -42,6 +42,8 @@ import logging
 import math
 import uuid
 from datetime import datetime, timedelta
+from app.services.chat import ChatService
+from app.services.users import UserService
 
 from app.database import connect, database_path, initialize_database, transaction
 from app.repositories.users import UserRepository
@@ -63,6 +65,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     MessageHandler,
     PreCheckoutQueryHandler,
+    TypeHandler,
     ContextTypes,
     filters,
 )
@@ -512,6 +515,14 @@ def init_db():
 def runtime_store(context):
     return context.application.bot_data.get("runtime_store")
 
+
+def chat_service(context):
+    service = context.application.bot_data.get("chat_service")
+    if service is None:
+        service = ChatService(db, runtime_store(context))
+        context.application.bot_data["chat_service"] = service
+    return service
+
 def gen_code(conn):
     chars = string.ascii_letters + string.digits
     while True:
@@ -521,7 +532,7 @@ def gen_code(conn):
 
 def get_user(user_id):
     conn = db()
-    row = UserRepository(conn).get(user_id)
+    row = conn.execute("SELECT u.*,COALESCE(p.profile_visible,1) AS profile_visible FROM users u LEFT JOIN user_preferences p USING(user_id) WHERE u.user_id=?", (user_id,)).fetchone()
     conn.close()
     return dict(row) if row else None
 
@@ -532,11 +543,12 @@ def get_user_by_code(code):
     return dict(row) if row else None
 
 def create_user(user_id, first_name, username, inviter_id=0):
-    conn = db()
-    code = gen_code(conn)
-    UserRepository(conn).create(user_id, code, first_name, username, inviter_id)
-    conn.commit(); conn.close()
-    return get_user(user_id)
+    user, _ = UserService(db).register_or_refresh(user_id, first_name, username, inviter_id)
+    return user
+
+
+def update_profile(user_id, **fields):
+    return ChatService(db, None).update_profile(user_id, **fields)
 
 def update_user(user_id, **fields):
     if not fields:
@@ -575,7 +587,7 @@ def touch(user_id):
     update_user(user_id, last_seen=int(time.time()))
 
 def profile_is_complete(u):
-    return bool(u and u["gender"] and u["age"] and u["province"] and u["city"])
+    return bool(u and u["gender"] in ("male", "female") and 9 <= u["age"] <= 99 and u["province"] and u["city"])
 
 def distance_km(u1, u2):
     if not u1 or not u2 or u1["lat"] is None or u2["lat"] is None:
@@ -608,8 +620,16 @@ def silent_text(u):
 # pending state of that user (see clear_state calls in the routers).
 # ============================================================================
 user_state = {}    # user_id -> {"state": str, "data": dict}
-search_queue = []  # list of {"user_id": int, "kind": str}
-partners = {}      # user_id -> partner user_id (active anonymous chat)
+
+def current_session(user_id):
+    from app.services.chat import ChatService
+
+    return ChatService(db, None).active_for(user_id)
+
+
+def current_partner(user_id):
+    session = current_session(user_id)
+    return (session["user_b"] if session["user_a"] == user_id else session["user_a"]) if session else None
 
 def set_state(user_id, state, **data):
     user_state[user_id] = {"state": state, "data": data}
@@ -684,17 +704,21 @@ def profile_text(u, viewer=None):
         f"{gps_line}\n"
         f"❤️ لایک‌ها: {likes_count}\n"
         f"🆔 آیدی: /user_{u['code']}\n"
-        f"💰 سکه: {u['coins']}"
+        + (f"💰 سکه: {u['coins']}" if viewer and viewer["user_id"] == u["user_id"] else "")
     )
 
 def my_profile_kb(u):
     like_state = "روشن ✅" if u["like_enabled"] else "خاموش ❌"
+    visible = int(u.get("profile_visible", 1))
+    account = int(u.get("is_active", 1))
     return InlineKeyboardMarkup([
         [gbtn("📍 موقعیت GPS من", "prof:gps")],
         [gbtn("❤️ لایک کننده ها", "prof:likers"), gbtn(f"❤️ لایک: {like_state}", "prof:liketoggle")],
         [gbtn("👥 مخاطبین من", "prof:contacts"), gbtn("🚫 بلاک شده ها", "prof:blocked")],
         [gbtn("⚙️ تنظیمات پیشرفته", "prof:advanced")],
         [gbtn("✏️ ویرایش پروفایل", "prof:edit")],
+        [gbtn(f"👁 نمایش پروفایل: {'روشن' if visible else 'خاموش'}", "privacy:visibility")],
+        [dbtn("⏸ غیرفعال کردن حساب" if account else "▶️ فعال کردن حساب", "account:toggle")],
     ])
 
 def advanced_kb():
@@ -743,14 +767,11 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         inviter = get_user_by_code(pending_code) if pending_code else None
         if inviter and inviter["user_id"] != user.id:
             inviter_id = inviter["user_id"]
-        u = create_user(user.id, user.first_name, user.username, inviter_id=inviter_id)
-        if inviter_id:
-            # Referral: +20 on entry (see docstring for the observed split)
-            add_coins(inviter_id, REFERRAL_ON_ENTRY)
-            conn = db()
-            conn.execute("UPDATE users SET invite_count = invite_count + 1, referral_entry_paid=1 WHERE user_id=?", (inviter_id,))
-            conn.commit(); conn.close()
-            update_user(user.id, referral_entry_paid=1)
+        u, created = UserService(db).register_or_refresh(
+            user.id, user.first_name, user.username, inviter_id=inviter_id
+        )
+        inviter_id = u["inviter_id"]
+        if created and inviter_id:
             try:
                 await context.bot.send_message(inviter_id, "🎉 یک نفر با لینک دعوت تو وارد ربات شد! +۲۰ سکه گرفتی 💰\nاگه پروفایلش رو کامل کنه، ۱۰ سکه دیگه هم می‌گیری.")
             except Exception:
@@ -762,8 +783,12 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # --- registered user ---
-    touch(user.id)
-    u = get_user(user.id)
+    u, _ = UserService(db).register_or_refresh(
+        user.id, user.first_name, user.username
+    )
+    if not u["is_active"]:
+        await update.effective_message.reply_text("حساب شما غیرفعال است. از تنظیمات پروفایل می‌توانید آن را فعال کنید.")
+        return
     if not profile_is_complete(u):
         await update.effective_message.reply_text(
             WELCOME_NEW.format(name=user.first_name or "دوست"), reply_markup=gender_kb())
@@ -774,22 +799,19 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(START_AGAIN, reply_markup=main_menu_kb())
 
 async def finish_profile_if_ready(update, context, user_id):
-    u = get_user(user_id)
-    if u and profile_is_complete(u) and not u["profile_complete"]:
-        coins = add_coins(user_id, PROFILE_COMPLETE_BONUS)
-        update_user(user_id, profile_complete=1)
-        if u["inviter_id"] and not u["referral_complete_paid"]:
-            add_coins(u["inviter_id"], REFERRAL_ON_COMPLETE)
-            update_user(user_id, referral_complete_paid=1)
+    service = UserService(db)
+    completed, coins, inviter_id = service.complete_profile(user_id, PROFILE_COMPLETE_BONUS, REFERRAL_ON_COMPLETE)
+    if completed:
+        if inviter_id:
             try:
-                await context.bot.send_message(u["inviter_id"], "🎉 کاربری که دعوت کرده بودی پروفایلش رو کامل کرد! +۱۰ سکه دیگه گرفتی 💰 (مجموع دعوت: ۳۰ سکه)")
+                await context.bot.send_message(inviter_id, "🎉 کاربری که دعوت کرده بودی پروفایلش رو کامل کرد! +۱۰ سکه دیگه گرفتی 💰 (مجموع دعوت: ۳۰ سکه)")
             except Exception:
                 pass
         await update.effective_message.reply_text(
             PROFILE_DONE.format(bonus=PROFILE_COMPLETE_BONUS, coins=coins),
             reply_markup=main_menu_kb())
         return True
-    if u and profile_is_complete(u):
+    if profile_is_complete(get_user(user_id)):
         await update.effective_message.reply_text(START_AGAIN, reply_markup=main_menu_kb())
         return True
     return False
@@ -927,15 +949,7 @@ def criteria_match(a_id, b_id, kind):
     return True
 
 def try_match(user_id, kind):
-    for entry in list(search_queue):
-        other = entry["user_id"]
-        if other == user_id or other in partners:
-            continue
-        if not criteria_match(user_id, other, kind) or not criteria_match(other, user_id, entry["kind"]):
-            continue
-        search_queue.remove(entry)
-        return other
-    return None
+    raise RuntimeError("Use the Redis-backed ChatService for matchmaking")
 
 CHAT_KB = InlineKeyboardMarkup([
     [gbtn("👤 پروفایل طرف مقابل", "chat:partner"), dbtn("❌ پایان چت", "chat:end")],
@@ -943,39 +957,26 @@ CHAT_KB = InlineKeyboardMarkup([
 ])
 
 async def connect_partners(context, a_id, b_id, session_id=None):
-    store = runtime_store(context)
-    if store:
-        try:
-            session_id = session_id or await store.set_active_chat(a_id, b_id)
-            if not session_id:
-                return False
-        except Exception:
-            log.exception("Redis pairing unavailable")
+    service = chat_service(context)
+    try:
+        session_id = session_id or await service.start_direct(a_id, b_id)
+        if not await service.validate_relay(session_id, a_id, b_id):
+            await service.end(a_id, session_id)
             return False
-    partners[a_id] = b_id
-    partners[b_id] = a_id
+    except Exception:
+        return False
     for uid in (a_id, b_id):
         try:
             await context.bot.send_message(uid, "✅ وصل شدی! الان داری با یک ناشناس چت می‌کنی.\nهر پیامی بفرستی براش ارسال می‌شه. برای تموم کردن چت «❌ پایان چت» رو بزن.\n🗑 با نوشتن deletall یا «حذف همه» پیام‌های خودت پاک می‌شن.", reply_markup=CHAT_KB)
         except Exception:
-            pass
+            await service.end(a_id, session_id)
+            return False
     return True
 
 async def end_chat(context, user_id, notify=True, reason=""):
-    partner_id = partners.pop(user_id, None)
+    ended = await chat_service(context).end(user_id)
+    partner_id = (ended["user_b"] if ended["user_a"] == user_id else ended["user_a"]) if ended else None
     if partner_id:
-        store = runtime_store(context)
-        if store:
-            try:
-                await store.end_chat(user_id, partner_id)
-            except Exception:
-                log.exception("Redis chat cleanup failed")
-                context.application.bot_data["runtime_store"] = None
-        partners.pop(partner_id, None)
-        conn = db()
-        conn.execute("INSERT INTO chats_done (user_id, partner_id, created_at) VALUES (?,?,?)", (user_id, partner_id, int(time.time())))
-        conn.execute("INSERT INTO chats_done (user_id, partner_id, created_at) VALUES (?,?,?)", (partner_id, user_id, int(time.time())))
-        conn.commit(); conn.close()
         if notify:
             for uid, other in ((user_id, partner_id), (partner_id, user_id)):
                 try:
@@ -997,8 +998,13 @@ async def end_chat(context, user_id, notify=True, reason=""):
 
 async def start_search(update, context, user_id, kind, cost=0):
     u = get_user(user_id)
-    if user_id in partners:
+    service = chat_service(context)
+    await service.reconcile(user_id)
+    if current_session(user_id):
         await update.effective_message.reply_text("الان توی یک چت هستی! اول چت فعلی رو تموم کن.")
+        return
+    if not u or not u["is_active"] or u["is_blocked"] or not profile_is_complete(u) or not u["profile_visible"]:
+        await update.effective_message.reply_text("پروفایل فعال و کامل لازم است. تنظیمات پروفایل را بررسی کن.")
         return
     if kind in ("girl", "boy"):
         if u["coins"] < cost:
@@ -1011,38 +1017,25 @@ async def start_search(update, context, user_id, kind, cost=0):
                 await update.effective_message.reply_text("⏳ کمی صبر کن و دوباره جستجو کن.")
                 return
             await store.touch_presence(user_id)
-            if not await store.enqueue_search(user_id, {"kind": kind, "cost": cost}):
-                await update.effective_message.reply_text("الان در یک چت فعالی. چت فعلی را پایان بده.")
-                return
-            for other, criteria in await store.search_candidates(user_id):
+            candidates = await service.queue_user(user_id, {"kind": kind, "cost": cost})
+            for other, criteria in candidates:
                 if not criteria_match(user_id, other, kind):
                     continue
                 if not criteria_match(other, user_id, criteria.get("kind", "random")):
                     continue
-                session_id = await store.pair_searches(user_id, other)
-                if not session_id:
+                if not service.eligible(user_id, other):
                     continue
-                await store.touch_presence(other)
-                conn = db()
                 try:
-                    UserRepository(conn).charge_search_pair(
-                        user_id, cost, other, int(criteria.get("cost", 0)), session_id
-                    )
+                    session_id = await service.pair(user_id, other, cost, int(criteria.get("cost", 0)))
                 except ValueError:
-                    await store.end_chat(user_id, other, session_id)
                     await store.enqueue_search(user_id, {"kind": kind, "cost": cost})
-                    await store.enqueue_search(other, criteria)
-                    await update.effective_message.reply_text("💰 موجودی سکه یکی از کاربران کافی نیست؛ دوباره جستجو کن.")
-                    return
-                except Exception:
-                    await store.end_chat(user_id, other, session_id)
-                    raise
-                finally:
-                    conn.close()
-                search_queue[:] = [e for e in search_queue if e["user_id"] not in (user_id, other)]
+                    if service.eligible(other, user_id):
+                        await store.enqueue_search(other, criteria)
+                    continue
                 if not await connect_partners(context, user_id, other, session_id=session_id):
                     await update.effective_message.reply_text("⚠️ اتصال جستجو ناپایدار است؛ دوباره تلاش کن.")
                 return
+            await store.enqueue_search(user_id, {"kind": kind, "cost": cost})
             kb = InlineKeyboardMarkup([[dbtn("❌ لغو جستجو", "search:cancel")]])
             await update.effective_message.reply_text("🔍 در حال جستجو برای یک هم‌صحبت...\nبه محض پیدا شدن، وصلت می‌کنم. منتظر بمون ⏳", reply_markup=kb)
             return
@@ -1050,29 +1043,7 @@ async def start_search(update, context, user_id, kind, cost=0):
             log.exception("Redis matchmaking unavailable")
             await update.effective_message.reply_text("⚠️ جستجو موقتاً در دسترس نیست؛ دوباره تلاش کن.")
             return
-    queued_entries = {entry["user_id"]: entry for entry in search_queue}
-    other = try_match(user_id, kind)
-    if other:
-        queued = queued_entries[other]
-        session_id = str(uuid.uuid4())
-        conn = db()
-        try:
-            UserRepository(conn).charge_search_pair(
-                user_id, cost, other, int(queued.get("cost", 0)), session_id
-            )
-        except ValueError:
-            if queued:
-                search_queue.append(queued)
-            await update.effective_message.reply_text("💰 موجودی سکه یکی از کاربران کافی نیست؛ دوباره جستجو کن.")
-            return
-        finally:
-            conn.close()
-        await connect_partners(context, user_id, other, session_id=session_id)
-    else:
-        if not any(e["user_id"] == user_id for e in search_queue):
-            search_queue.append({"user_id": user_id, "kind": kind, "cost": cost})
-        kb = InlineKeyboardMarkup([[dbtn("❌ لغو جستجو", "search:cancel")]])
-        await update.effective_message.reply_text("🔍 در حال جستجو برای یک هم‌صحبت...\nبه محض پیدا شدن، وصلت می‌کنم. منتظر بمون ⏳", reply_markup=kb)
+    await update.effective_message.reply_text("جستجو موقتاً در دسترس نیست. لطفاً دوباره تلاش کن.")
 
 def stranger_submenu_kb():
     return InlineKeyboardMarkup([
@@ -1102,25 +1073,34 @@ def query_users(viewer_id, mode):
     viewer = get_user(viewer_id)
     conn = db()
     if mode == "province":
-        rows = conn.execute("SELECT * FROM users WHERE province=? AND user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 20", (viewer["province"], viewer_id)).fetchall()
+        rows = conn.execute("SELECT * FROM users WHERE province=? AND user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 100", (viewer["province"], viewer_id)).fetchall()
     elif mode == "age":
-        rows = conn.execute("SELECT * FROM users WHERE age=? AND user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 20", (viewer["age"], viewer_id)).fetchall()
+        rows = conn.execute("SELECT * FROM users WHERE age=? AND user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 100", (viewer["age"], viewer_id)).fetchall()
     elif mode == "new":
-        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY created_at DESC LIMIT 20", (viewer_id,)).fetchall()
+        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY created_at DESC LIMIT 100", (viewer_id,)).fetchall()
     elif mode == "nochat":
-        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 50", (viewer_id,)).fetchall()
-        rows = [r for r in rows if r["user_id"] not in partners][:20]
+        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 100", (viewer_id,)).fetchall()
+        rows = [r for r in rows if not current_session(r["user_id"])][:20]
     elif mode == "nearby":
         rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND lat IS NOT NULL AND profile_complete=1 LIMIT 100", (viewer_id,)).fetchall()
-        rows = sorted([dict(r) for r in rows], key=lambda t: distance_km(viewer, t) if distance_km(viewer, t) is not None else 99999)[:20]
-        conn.close()
-        return [dict(r) if not isinstance(r, dict) else r for r in rows]
     elif mode == "advanced":
-        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND province=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 20", (viewer_id, viewer["province"])).fetchall()
+        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND province=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 100", (viewer_id, viewer["province"])).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 20", (viewer_id,)).fetchall()
+        rows = conn.execute("SELECT * FROM users WHERE user_id!=? AND profile_complete=1 ORDER BY last_seen DESC LIMIT 100", (viewer_id,)).fetchall()
+    rows = [dict(row) for row in rows]
+    visible_ids = {row["user_id"] for row in conn.execute(
+        "SELECT u.user_id FROM users u LEFT JOIN user_preferences p USING(user_id) "
+        "WHERE u.is_active=1 AND u.is_blocked=0 AND COALESCE(p.profile_visible,1)=1"
+    ).fetchall()}
+    blocked_ids = {row["target_id"] for row in conn.execute(
+        "SELECT target_id FROM blocks WHERE owner_id=? UNION SELECT owner_id AS target_id FROM blocks WHERE target_id=?",
+        (viewer_id, viewer_id),
+    ).fetchall()}
     conn.close()
-    return [dict(r) for r in rows]
+    rows = [row for row in rows if row["user_id"] in visible_ids and row["user_id"] not in blocked_ids]
+    if mode == "nearby":
+        rows.sort(key=lambda row: distance_km(viewer, row) if distance_km(viewer, row) is not None else 99999)
+    return rows[:20]
 
 # ============================================================================
 # OTHER USER PROFILE ACTIONS (§10)
@@ -1166,10 +1146,20 @@ async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_endchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     clear_state(user.id)
-    if user.id in partners:
+    if current_session(user.id):
         await end_chat(context, user.id)
     else:
         await update.effective_message.reply_text("الان توی چتی نیستی!")
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user_id = update.effective_user.id
+    if get_state(user_id) == "report_reason":
+        clear_state(user_id)
+        await update.effective_message.reply_text("ثبت گزارش لغو شد.")
+        return
+    clear_state(user_id)
+    await update.effective_message.reply_text("عملیات لغو شد.", reply_markup=main_menu_kb())
 
 # ============================================================================
 # CALLBACK ROUTER
@@ -1178,17 +1168,25 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     q = update.callback_query
     user_id = q.from_user.id
     store = runtime_store(context)
+    data = q.data or ""
+    sensitive_profile_action = data.startswith(("edit:", "ob:", "privacy:", "account:"))
+    if sensitive_profile_action and not store:
+        await q.answer("این عملیات موقتاً در دسترس نیست.", show_alert=True)
+        return
     if store:
         try:
             await store.touch_presence(user_id)
-            if q.data.startswith("edit:") and not await store.allow_rate(user_id, "profile", 10, 60):
+            if sensitive_profile_action and not await store.allow_rate(user_id, "profile", 10, 60):
                 await q.answer("⏳ لطفاً کمی بعد دوباره تلاش کن.", show_alert=True)
                 return
         except Exception:
             log.exception("Redis activity tracking unavailable")
-    data = q.data or ""
-    u = get_user(user_id) or create_user(user_id, q.from_user.first_name, q.from_user.username)
-    touch(user_id)
+            if sensitive_profile_action:
+                await q.answer("این عملیات موقتاً در دسترس نیست.", show_alert=True)
+                return
+    u, _ = UserService(db).register_or_refresh(
+        user_id, q.from_user.first_name, q.from_user.username
+    )
 
     # --- forced-join gate re-check ---
     if data == "gate:check":
@@ -1203,10 +1201,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer(GATE_ALERT, show_alert=True)
         return
 
+    if not u["is_active"] and data != "account:toggle":
+        await q.answer("حساب شما غیرفعال است.", show_alert=True)
+        return
+
     # --- onboarding / edit gender ---
     if data.startswith("ob:gender:"):
         gender = data.split(":")[-1]
-        update_user(user_id, gender=gender)
+        update_profile(user_id, gender=gender)
         if get_state(user_id) == "edit_gender":
             clear_state(user_id)
             await q.answer("✅ جنسیتت به‌روزرسانی شد!")
@@ -1249,6 +1251,33 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer()
         await context.bot.send_message(user_id, DELETED_ACCOUNT_TEXT,
                                        reply_markup=InlineKeyboardMarkup([[gbtn("💳 پرداخت", "delacc:pay")]]))
+        return
+    if data == "privacy:visibility":
+        try:
+            service = chat_service(context)
+            prefs = db()
+            row = prefs.execute("SELECT profile_visible FROM user_preferences WHERE user_id=?", (user_id,)).fetchone()
+            prefs.close()
+            visible = not bool(row["profile_visible"] if row else 1)
+            service.set_profile_visible(user_id, visible)
+            await q.answer("نمایش پروفایل تغییر کرد.", show_alert=True)
+        except Exception:
+            await q.answer("ذخیره تنظیمات ممکن نیست.", show_alert=True)
+        return
+    if data == "account:toggle":
+        active = not bool(u["is_active"])
+        try:
+            chat_service(context).set_account_active(user_id, active)
+            if not active:
+                session = current_session(user_id)
+                if session:
+                    await end_chat(context, user_id)
+                if store:
+                    await store.cancel_search(user_id)
+            await q.answer("حساب فعال شد." if active else "حساب غیرفعال شد.", show_alert=True)
+        except Exception:
+            log.exception("Account activation toggle failed")
+            await q.answer("ذخیره تغییر انجام نشد.", show_alert=True)
         return
 
     # --- credit ---
@@ -1464,12 +1493,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kind = data.split(":")[1]
         await q.answer()
         if kind == "cancel":
-            search_queue[:] = [e for e in search_queue if e["user_id"] != user_id]
             if store:
                 try:
                     await store.cancel_search(user_id)
                 except Exception:
                     log.exception("Redis search cancellation failed")
+                    await q.answer("جستجو فعلاً قابل لغو نیست؛ دوباره تلاش کن.", show_alert=True)
+                    return
             await context.bot.send_message(user_id, "❌ جستجو لغو شد.", reply_markup=main_menu_kb())
             return
         cost = COST_SEARCH_GIRL if kind in ("girl", "boy") else 0
@@ -1488,19 +1518,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # --- in-chat buttons ---
     if data == "chat:end":
         await q.answer()
-        if user_id in partners:
+        if current_session(user_id):
             await end_chat(context, user_id)
         return
     if data == "chat:partner":
         await q.answer()
-        pid = partners.get(user_id)
+        pid = current_partner(user_id)
         if pid:
             p = get_user(pid)
             if p:
                 await show_other_profile(update, context, user_id, p["code"], in_chat=True)
         return
     if data == "chat:notify_end":
-        pid = partners.get(user_id)
+        pid = current_partner(user_id)
         if not pid:
             await q.answer("الان توی چتی نیستی!", show_alert=True)
             return
@@ -1539,7 +1569,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if int(time.time()) - target["last_seen"] > 15 * 60:
                 await context.bot.send_message(user_id, "💤 این کاربر بیش از ۱۵ دقیقه‌ست آفلاینه؛ درخواست چت ارسال نشد.")
                 return
-            if tid in partners or user_id in partners:
+            if current_session(tid) or current_session(user_id) or chat_service(context).eligible(user_id, tid) is False:
                 await context.bot.send_message(user_id, "یکی از شما در حال حاضر توی چته!")
                 return
             kb = InlineKeyboardMarkup([[
@@ -1576,20 +1606,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await q.answer("➕ به مخاطبینت اضافه شد ✅", show_alert=True)
             return
         if action == "block":
-            conn = db()
-            conn.execute("INSERT OR IGNORE INTO blocks (owner_id, target_id, created_at) VALUES (?,?,?)", (user_id, tid, int(time.time())))
-            conn.commit(); conn.close()
+            if store:
+                try:
+                    if not await store.allow_rate(user_id, "sensitive", 5, 3600):
+                        await q.answer("لطفاً کمی بعد دوباره تلاش کن.", show_alert=True)
+                        return
+                except Exception:
+                    await q.answer("این عملیات موقتاً در دسترس نیست.", show_alert=True)
+                    return
+            try:
+                await chat_service(context).block(user_id, tid)
+            except ValueError:
+                await q.answer("کاربر برای بلاک معتبر نیست.", show_alert=True)
+                return
             await q.answer("🚫 کاربر بلاک شد.", show_alert=True)
-            if partners.get(user_id) == tid:
+            session = current_session(user_id)
+            if session and tid in (session["user_a"], session["user_b"]):
                 await end_chat(context, user_id, reason=" (طرف مقابل بلاک شد)")
             return
         if action == "report":
-            await q.answer("🚫 گزارشت ثبت و برای مدیریت ارسال شد. اگه گزارش صحیح باشه ۵ سکه پاداش می‌گیری.", show_alert=True)
-            for admin_id in ADMIN_IDS:
-                try:
-                    await context.bot.send_message(admin_id, f"🚫 گزارش جدید\nگزارش‌دهنده: /user_{u['code']} ({user_id})\nکاربر گزارش‌شده: /user_{code} ({tid})")
-                except Exception:
-                    pass
+            session = current_session(user_id)
+            if not session or tid not in (session["user_a"], session["user_b"]) or user_id not in (session["user_a"], session["user_b"]):
+                await q.answer("گزارش فقط برای هم‌صحبت فعلی یا اخیر ثبت می‌شود.", show_alert=True)
+                return
+            set_state(user_id, "report_reason", target_id=tid, session_id=session["id"])
+            await q.answer("دلیل گزارش را بفرست.", show_alert=True)
+            await context.bot.send_message(user_id, "دلیل گزارش را در یک پیام بنویس (۵ تا ۵۰۰ نویسه). برای لغو /cancel را بفرست.")
             return
         if action in ("notify_online", "notify_chatend"):
             kind = "online" if action == "notify_online" else "chatend"
@@ -1624,6 +1666,12 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 pass
             return
         if action == "accept":
+            if not q.message or q.message.chat_id != user_id:
+                await q.answer("درخواست نامعتبر است.", show_alert=True)
+                return
+            if not chat_service(context).eligible(user_id, requester["user_id"]):
+                await q.answer("یکی از کاربران فعال یا واجد شرایط چت نیست.", show_alert=True)
+                return
             if requester["coins"] < COST_CHAT_REQUEST:
                 await q.answer("درخواست‌دهنده سکه کافی نداره!", show_alert=True)
                 try:
@@ -1631,15 +1679,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 except Exception:
                     pass
                 return
-            add_coins(requester["user_id"], -COST_CHAT_REQUEST)
             await q.answer("✅ قبول شد! در حال اتصال...")
             try:
                 await q.message.edit_text("✅ درخواست چت قبول شد!")
             except Exception:
                 pass
-            if not await connect_partners(context, user_id, requester["user_id"]):
-                add_coins(requester["user_id"], COST_CHAT_REQUEST)
+            try:
+                session_id = await chat_service(context).start_direct(requester["user_id"], user_id, COST_CHAT_REQUEST)
+            except Exception:
                 await context.bot.send_message(user_id, "⚠️ اتصال فعلاً ممکن نیست؛ درخواست‌دهنده را مسترد کردیم.")
+                return
+            if not await connect_partners(context, user_id, requester["user_id"], session_id=session_id):
+                await chat_service(context).end(user_id, session_id)
+                await context.bot.send_message(user_id, "⚠️ اتصال فعلاً ممکن نیست.")
             return
 
     # --- admin ---
@@ -1653,8 +1705,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             conn = db()
             total = conn.execute("SELECT COUNT(*) c FROM users").fetchone()["c"]
             coins = conn.execute("SELECT COALESCE(SUM(coins),0) s FROM users").fetchone()["s"]
+            active = conn.execute("SELECT COUNT(*) c FROM chat_sessions WHERE status='active'").fetchone()["c"]
             conn.close()
-            await context.bot.send_message(user_id, f"📊 آمار ربات\n\n👥 کل کاربران: {total}\n💰 مجموع سکه‌ها: {coins}\n💬 چت‌های فعال: {len(partners)//2}\n🔍 در صف جستجو: {len(search_queue)}")
+            await context.bot.send_message(user_id, f"📊 آمار ربات\n\n👥 کل کاربران: {total}\n💰 مجموع سکه‌ها: {coins}\n💬 چت‌های فعال: {active}\n🔍 صف جستجو در Redis")
         elif action == "broadcast":
             set_state(user_id, "admin_broadcast")
             await context.bot.send_message(user_id, "📣 متن ارسال همگانی رو بفرست:")
@@ -1699,10 +1752,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await store.touch_presence(user_id)
         except Exception:
             log.exception("Redis presence refresh failed")
-    u = get_user(user_id)
-    if u is None:
-        u = create_user(user_id, user.first_name, user.username)
-    touch(user_id)
+    u, _ = UserService(db).register_or_refresh(
+        user_id, user.first_name, user.username
+    )
     await notify_online_watchers(context, user_id)
     text = msg.text or msg.caption or ""
 
@@ -1711,10 +1763,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await on_successful_payment(update, context)
         return
 
+    if not u["is_active"] and text not in (MAIN_PROFILE, MAIN_HELP, BACK_TEXT):
+        if current_session(user_id):
+            await end_chat(context, user_id)
+        await msg.reply_text("حساب شما غیرفعال است. پروفایل را باز کن تا دوباره فعالش کنی.", reply_markup=main_menu_kb())
+        return
+
     # --- location (GPS registration) ---
     if msg.location:
         if get_state(user_id) in ("await_location", "ob_gps", "edit_gps_state"):
-            update_user(user_id, lat=msg.location.latitude, lon=msg.location.longitude)
+            update_profile(user_id, lat=msg.location.latitude, lon=msg.location.longitude)
             clear_state(user_id)
             await msg.reply_text("📍 موقعیت GPS تو با موفقیت ثبت شد ✅", reply_markup=main_menu_kb())
         return
@@ -1722,19 +1780,71 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = get_state(user_id)
     state_data = user_state.get(user_id, {}).get("data", {})
 
+    if state in ("ob_age", "ob_province", "ob_city", "edit_age", "edit_province", "edit_city", "edit_name", "edit_photo", "await_location", "edit_gps_state"):
+        if not store:
+            await msg.reply_text("تغییر پروفایل موقتاً در دسترس نیست.")
+            return
+        try:
+            if not await store.allow_rate(user_id, "profile", 10, 60):
+                await msg.reply_text("⏳ لطفاً کمی بعد دوباره تلاش کن.")
+                return
+        except Exception:
+            log.exception("Profile update rate limit unavailable")
+            await msg.reply_text("تغییر پروفایل موقتاً در دسترس نیست.")
+            return
+
+    if state == "report_reason":
+        if text.strip() == "/cancel":
+            clear_state(user_id)
+            await msg.reply_text("ثبت گزارش لغو شد.")
+            return
+        reason = text.strip()
+        if len(reason) < 5 or len(reason) > 500:
+            await msg.reply_text("دلیل گزارش باید بین ۵ تا ۵۰۰ نویسه باشد.")
+            return
+        if store:
+            try:
+                if not await store.allow_rate(user_id, "report", 3, 86400):
+                    clear_state(user_id)
+                    await msg.reply_text("محدودیت ثبت گزارش روزانه.")
+                    return
+            except Exception:
+                await msg.reply_text("ثبت گزارش موقتاً در دسترس نیست.")
+                return
+        try:
+            report_id = chat_service(context).report(user_id, int(state_data["target_id"]), state_data["session_id"], reason)
+        except ValueError:
+            clear_state(user_id)
+            await msg.reply_text("این گزارش دیگر برای یک گفت‌وگوی معتبر نیست.")
+            return
+        clear_state(user_id)
+        await msg.reply_text("گزارش شما به‌صورت محرمانه ثبت شد.")
+        await end_chat(context, user_id)
+        for admin_id in ADMIN_IDS:
+            try:
+                await context.bot.send_message(admin_id, f"گزارش جدید #{report_id} ثبت شد.")
+            except Exception:
+                pass
+        return
+
     # Waiting-state rule: a new command or main-menu press cancels pending state.
     if (text.startswith("/") or text in MENU_TEXTS) and state not in (None,):
         # onboarding reply-keyboard steps are the exception (they ARE the state)
-        if state not in ("ob_age", "ob_province", "ob_city", "edit_age", "edit_province", "edit_city"):
+        if state not in ("ob_age", "ob_province", "ob_city", "edit_age", "edit_province", "edit_city", "report_reason"):
             clear_state(user_id)
             state = None
 
     # ---------------- in-chat relay ----------------
-    if user_id in partners and state is None:
+    session = current_session(user_id)
+    if session and state is None:
+        service = chat_service(context)
+        await service.reconcile(user_id)
+        session = current_session(user_id)
+    if session and state is None:
         if text.strip() in ("deletall", "حذف همه"):
-            pid = partners[user_id]
+            pid = session["user_b"] if session["user_a"] == user_id else session["user_a"]
             conn = db()
-            rows = conn.execute("SELECT partner_msg_id FROM relay WHERE sender_id=? AND partner_id=? ORDER BY id DESC LIMIT 100", (user_id, pid)).fetchall()
+            rows = conn.execute("SELECT partner_msg_id FROM relay WHERE sender_id=? AND partner_id=? AND session_id=? ORDER BY id DESC LIMIT 100", (user_id, pid, session["id"])).fetchall()
             conn.close()
             deleted = 0
             for r in rows:
@@ -1745,29 +1855,16 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     pass
             await msg.reply_text(f"🗑 {deleted} پیامت از چت حذف شد.")
             return
-        pid = partners[user_id]
-        if store:
-            try:
-                if not await store.active_session(user_id, pid):
-                    partners.pop(user_id, None)
-                    partners.pop(pid, None)
-                    await msg.reply_text("❌ نشست چت معتبر نیست؛ دوباره جستجو کن.", reply_markup=main_menu_kb())
-                    return
-                if not await store.allow_rate(user_id, "message", 30, 10):
-                    await msg.reply_text("⏳ سرعت ارسال پیام زیاد است.")
-                    return
-            except Exception:
-                log.exception("Redis chat validation unavailable; message relay denied")
-                await msg.reply_text("⚠️ ارتباط موقتاً در دسترس نیست. پیام ارسال نشد.")
-                return
+        if not store:
+            await msg.reply_text("⚠️ گفت‌وگو موقتاً در دسترس نیست. پیام ارسال نشد.")
+            return
         try:
-            sent = await context.bot.copy_message(chat_id=pid, from_chat_id=msg.chat_id, message_id=msg.message_id)
-            conn = db()
-            conn.execute("INSERT INTO relay (sender_id, partner_id, partner_msg_id, created_at) VALUES (?,?,?,?)",
-                         (user_id, pid, sent.message_id, int(time.time())))
-            conn.commit(); conn.close()
-        except Exception as e:
-            log.warning("relay failed: %s", e)
+            delivered = await service.relay(context.bot, msg, user_id)
+            if not delivered:
+                await msg.reply_text("پیام ارسال نشد؛ لطفاً وضعیت گفت‌وگو را بررسی کن.")
+        except Exception:
+            log.exception("Anonymous relay failed")
+            await msg.reply_text("ارسال پیام موقتاً ناموفق بود.")
         return
 
     # ---------------- onboarding / edit reply-keyboard states ----------------
@@ -1781,7 +1878,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await msg.reply_text(START_AGAIN, reply_markup=main_menu_kb())
             return
         if text.isdigit() and 9 <= int(text) <= 99:
-            update_user(user_id, age=int(text))
+            update_profile(user_id, age=int(text))
             if state == "ob_age":
                 set_state(user_id, "ob_province")
                 await msg.reply_text(ASK_PROVINCE, reply_markup=province_kb())
@@ -1798,7 +1895,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(START_AGAIN, reply_markup=main_menu_kb())
             return
         if text in PROVINCES:
-            update_user(user_id, province=text)
+            update_profile(user_id, province=text)
             nxt = "ob_city" if state == "ob_province" else "edit_city"
             set_state(user_id, nxt, province=text)
             await msg.reply_text(ASK_CITY, reply_markup=city_kb(text))
@@ -1813,7 +1910,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await msg.reply_text(ASK_PROVINCE, reply_markup=province_kb())
             return
         if text in cities_for(province):
-            update_user(user_id, city=text)
+            update_profile(user_id, city=text)
             was_onboarding = state == "ob_city"
             clear_state(user_id)
             if was_onboarding:
@@ -1827,7 +1924,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # ---------------- text-input states ----------------
     if state == "edit_name" and text:
-        update_user(user_id, first_name=text[:64])
+        update_profile(user_id, first_name=text[:64])
         clear_state(user_id)
         await msg.reply_text("📛 اسمت به‌روزرسانی شد ✅", reply_markup=main_menu_kb())
         return
@@ -1848,6 +1945,13 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not target:
             clear_state(user_id)
             await msg.reply_text("❌ کاربر پیدا نشد.")
+            return
+        relation = db()
+        denied = UserRepository(relation).is_blocked_between(user_id, target["user_id"])
+        relation.close()
+        if denied:
+            clear_state(user_id)
+            await msg.reply_text("ارسال به این کاربر در دسترس نیست.", reply_markup=main_menu_kb())
             return
         if len(text) > 200:
             await msg.reply_text("⚠️ پیام دایرکت حداکثر ۲۰۰ کاراکتره! کوتاه‌تر بنویس:")
@@ -1904,7 +2008,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if m:
         if not await gate_or_pass(update, context, user_id):
             return
-        await show_other_profile(update, context, user_id, m.group(1), in_chat=(partners.get(user_id) == (get_user_by_code(m.group(1)) or {}).get("user_id")))
+        session = current_session(user_id)
+        target = get_user_by_code(m.group(1)) or {}
+        in_chat = bool(session and target.get("user_id") in (session["user_a"], session["user_b"]))
+        await show_other_profile(update, context, user_id, m.group(1), in_chat=in_chat)
         return
 
     # ---------------- main menu (gated) ----------------
@@ -1962,9 +2069,11 @@ async def post_init(app: Application):
         store = RuntimeStore.from_url()
         await store.ping()
         await store.clear_active_chats()
+        await store.clear_searches()
+        ChatService(db, store).close_active_on_restart()
         app.bot_data["runtime_store"] = store
     except Exception:
-        log.exception("Redis unavailable; matchmaking will use process-local fallback")
+        log.exception("Redis unavailable; matchmaking and relay will fail closed")
         app.bot_data["runtime_store"] = None
         if store:
             try:
@@ -1988,11 +2097,24 @@ async def post_shutdown(app: Application):
     if store:
         await store.close()
 
+
+async def ensure_registered(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    telegram_user = update.effective_user
+    command = (update.effective_message.text or "").split(" ", 1)[0].split("@", 1)[0] if update.effective_message else ""
+    if not telegram_user or command == "/start":
+        return
+    try:
+        UserService(db).register_or_refresh(telegram_user.id, telegram_user.first_name, telegram_user.username)
+    except Exception:
+        log.exception("Could not register or refresh Telegram user")
+
 def main():
     if not BOT_TOKEN:
         raise SystemExit("BOT_TOKEN is not set — copy .env.example to .env and fill it in.")
     init_db()
     app = ApplicationBuilder().token(BOT_TOKEN).post_init(post_init).post_shutdown(post_shutdown).build()
+
+    app.add_handler(TypeHandler(Update, ensure_registered), group=-1)
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("id", cmd_id))
@@ -2009,6 +2131,7 @@ def main():
         app.add_handler(CommandHandler(key, make_help_handler(key)))
     app.add_handler(CommandHandler("admin", cmd_admin))
     app.add_handler(CommandHandler("endchat", cmd_endchat))
+    app.add_handler(CommandHandler("cancel", cmd_cancel))
 
     app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(PreCheckoutQueryHandler(on_precheckout))

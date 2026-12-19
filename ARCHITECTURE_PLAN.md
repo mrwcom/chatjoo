@@ -10,7 +10,7 @@
 | Admin API | Authenticated admin and internal payment-event endpoints | Same SQLite file and repositories as bot; Redis rate-limit helper when available. |
 | SQLite | Permanent users, profile, coins/ledger, relations, settings, payments, moderation, audit and jobs | `/data/chatjoo.sqlite3` on shared named volume in Docker. WAL enabled. |
 | Redis | Presence, matchmaking queue/pairs, locks, rate limits, cache and ephemeral job notification | Separate persistent Redis volume; contents are disposable and never sole copy of financial/user records. |
-| Migration service | Serialize schema upgrade before bot/API startup | One-shot Compose service applying versioned migrations. Populated unversioned databases require backup and trial migration. |
+| Migration service | Serialize schema upgrade before bot/API startup | One-shot Compose service applying versioned migrations. Existing databases with pending versions require backup and trial migration. |
 | Admin frontend | Persian RTL management application | Not present in this phase; should call Admin API and hold no authoritative data. |
 | Worker | Reliable delivery/reconciliation for durable jobs | Not implemented; later phase may add a separate process backed by SQLite jobs/outbox and Redis notifications. |
 
@@ -20,9 +20,11 @@ Both `bot.py` and `app.api` call `app.database.connect()`, resolve `CHATJOO_DATA
 
 Database schema changes use ordered Python migration functions recorded in `schema_migrations`. Migration uses SQLite write locking and one transaction, and the Compose one-shot migration dependency starts application services only after success. Bot standalone startup calls the same idempotent migration path. New migrations must preserve source rows, verify constraints and include temporary-file tests.
 
+Phase 03 integration lives in `app/services/users.py`, `app/services/chat.py`, `app/repositories/{users,relationships,chat_sessions}.py`, migration v4 and the existing bot handlers. Durable sessions/reports are stored in SQLite; relay validates both SQLite participant ownership and the Redis session. The updated polling process has not been started.
+
 ## Redis Runtime Behavior
 
-Redis keys use the `chatjoo:` namespace. Presence, searches and active chat pairs expire. Lua scripts atomically enqueue/pair/end sessions; locks use random ownership tokens. Rate limits use fixed-window counters and cache entries have explicit TTLs. Bot verifies the Redis active session before relay. If Redis is unavailable at bot startup, matching falls back to the existing process-local mode; if Redis becomes unavailable mid-session, matchmaking/relay fail closed. API SQLite actions continue if Redis is down, and admin rate limiting fails open with an error log.
+Redis keys use the `chatjoo:` namespace. Presence, searches and active chat pairs expire. Lua scripts atomically enqueue/pair/end sessions; locks use random ownership tokens. Rate limits use fixed-window counters and cache entries have explicit TTLs. Bot verifies the Redis active session before relay. If Redis is unavailable at bot startup, matchmaking and relay fail closed; the in-memory user interaction state is limited to onboarding/report prompts, not matching authority. API SQLite actions continue if Redis is down, and admin rate limiting fails open with an error log.
 
 SQLite remains the source for broadcasts and other permanent jobs. Redis broadcast entries are only wake-up hints. A worker and recovery/retry process remain required before broadcasts can be considered delivered.
 

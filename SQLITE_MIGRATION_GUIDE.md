@@ -9,11 +9,11 @@ For a local database:
 ```sh
 mkdir -m 700 -p backups
 CHATJOO_DATABASE_PATH=/absolute/path/to/bot.db \
-CHATJOO_MIGRATION_BACKUP=/absolute/protected/backups/chatjoo-before-v3.sqlite3 \
+CHATJOO_MIGRATION_BACKUP=/absolute/protected/backups/chatjoo-before-phase3.sqlite3 \
 python -m app.init_db
 ```
 
-The runner uses SQLite’s backup API, creates the backup with mode `0600`, verifies its integrity, tests all migrations on a separate temporary copy, checks existing table row counts, leaves the backup unchanged, and only then migrates the original. Migration failure stops without replacing the original. Version 3 refuses orphaned legacy relationship rows and preserves them in the untouched original/backup for manual repair.
+The runner uses SQLite’s backup API, creates the backup with mode `0600`, verifies its integrity, tests all migrations on a separate temporary copy, checks existing table row counts, leaves the backup unchanged, and only then migrates the original. Migration failure stops without replacing the original. Version 3 refuses orphaned legacy relationship rows; version 4 adds session/report constraints. Failed migrations preserve the untouched original/backup for manual repair.
 
 For Compose, provide the same `CHATJOO_MIGRATION_BACKUP` in `.env` (under the mounted `/data` path, with a directory already created and protected), then run `docker compose up -d --build`. When no database exists, the migration service creates the new schema without a legacy backup. After a database has migration history, repeat startup is deterministic and does not create another backup.
 

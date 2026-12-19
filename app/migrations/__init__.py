@@ -6,13 +6,19 @@ from pathlib import Path
 import tempfile
 
 from ..database import connect, transaction
-from . import v001_legacy_schema, v002_shared_application, v003_legacy_relationship_constraints
+from . import (
+    v001_legacy_schema,
+    v002_shared_application,
+    v003_legacy_relationship_constraints,
+    v004_chat_safety,
+)
 
 
 MIGRATIONS = (
     (1, "legacy_schema", v001_legacy_schema.up),
     (2, "shared_application", v002_shared_application.up),
     (3, "legacy_relationship_constraints", v003_legacy_relationship_constraints.up),
+    (4, "chat_safety", v004_chat_safety.up),
 )
 
 

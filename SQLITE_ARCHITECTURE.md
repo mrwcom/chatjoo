@@ -13,15 +13,16 @@ Each connection enables WAL, `foreign_keys=ON`, `synchronous=NORMAL`, and config
 
 ## Schema and Migration Model
 
-`app/migrations/` contains ordered Python migration modules and `schema_migrations` records applied versions. Current schema version is 3:
+`app/migrations/` contains ordered Python migration modules and `schema_migrations` records applied versions. Current schema version is 4:
 
 - Version 1 establishes the legacy bot tables if absent.
 - Version 2 adds shared API records and account/payment/moderation/job tables. Nonzero balances are copied to append-only `coin_transactions` as `opening_balance` entries with stable per-user keys; no purchase history is inferred.
 - Version 3 rebuilds legacy relationship/history tables with user foreign keys and indexes. It refuses to migrate if legacy relations reference missing users. Data is retained for operator repair; no orphan is silently discarded.
+- Version 4 adds account active state, session-bound reports, a relay session reference, and guards against duplicate active participant sessions.
 
 `app.init_db` is the explicit migration entry point. Compose serializes migration in a one-shot `migrate` service before bot/API startup. Bot standalone startup also invokes the idempotent migration runner. Any existing database with pending migrations requires a protected `CHATJOO_MIGRATION_BACKUP` path; the runner creates a mode-0600 SQLite backup, tests migration on a separate temporary copy, checks integrity and pre-existing table row counts, preserves the pristine backup, then migrates the configured file. Failures stop startup with the original file intact.
 
-Legacy tables retain identifiers, profile codes, balances, referral fields, relationship rows and timestamps. The new schema includes preferences, coin ledger, payment orders/events/fulfillment, referrals, photo reviews, reports, settings, admin identities/audit, broadcast jobs/recipients, chat sessions and background jobs. Advertising tables are deferred until the advertising phase. Table existence does not mean every related product feature is implemented.
+Legacy tables retain identifiers, profile codes, balances, referral fields, relationship rows and timestamps. The new schema includes preferences, coin ledger, payment orders/events/fulfillment, referrals, photo reviews, reports, settings, admin identities/audit, broadcast jobs/recipients, chat sessions and background jobs. Version 4 leaves old relay rows unassociated rather than assigning fabricated sessions. Advertising tables are deferred until the advertising phase. Table existence does not mean every related product feature is implemented.
 
 ## Bot and Admin API Sharing
 

@@ -1,6 +1,6 @@
 # Implementation Status
 
-Statuses reflect implementation and verification in this repository. A schema/table or handler alone does not count as a completed product feature.
+Statuses distinguish code, automated verification and deployment. Existing tables or handlers alone do not count as completed behavior.
 
 ## Phase 01: Repository Audit and Roadmap
 
@@ -14,74 +14,80 @@ Statuses reflect implementation and verification in this repository. A schema/ta
 
 - Use one configurable file path and shared SQLite connection/access layer. **COMPLETED**
 - Add versioned migrations, backup gate, trial migration, row-count/integrity checks and rollback tests. **COMPLETED**
-- Preserve legacy identity/profile/balance/referral/relation data and introduce opening-balance ledger entries. **COMPLETED** in isolated migration tests; no production SQLite file was present to migrate.
-- Move Admin API off PostgreSQL/SQLAlchemy and share users/settings with the bot. **COMPLETED** in automated temporary-file integration test.
-- Implement Redis presence/search/pair/lock/cache/rate-limit foundation and bot runtime calls. **COMPLETED** for implemented primitives; fake-client tests and isolated Redis 7 Lua checks passed.
-- Update Compose for bot/API/shared SQLite/Redis and preserve legacy PostgreSQL volume. **COMPLETED** for configuration; both env-file validations and all application image builds passed.
-- Build and verify standalone API/migration containers. **COMPLETED**; API health passed and image migration reached schema version 3.
-- Start bot/API services together in a staged Compose deployment. **NOT STARTED**
-- Add operational backup/restore verification for deployed data and migration procedure. **NOT STARTED**
+- Preserve legacy identity/profile/balance/referral/relation data and introduce opening-balance ledger entries. **COMPLETED** in isolated migration tests; no production SQLite file was migrated.
+- Move Admin API off PostgreSQL/SQLAlchemy and share users/settings with the bot. **COMPLETED** in automated temporary-file integration tests.
+- Implement Redis runtime primitives and bot calls. **COMPLETED** at Phase 02 scope; disposable Redis 7 checks passed.
+- Update Compose and build bot/API/migration images while preserving the legacy PostgreSQL volume. **COMPLETED** at configuration/build level.
+- Start bot/API services together in staged Compose deployment. **NOT STARTED**
+- Verify deployed-data backup/restore procedure. **NOT STARTED**
 
-**Phase status: IN PROGRESS.** Acceptance is incomplete until staged Compose deployment and production-data backup/restore verification.
+**Phase status: IN PROGRESS (code complete; the new Compose stack is not deployed).**
 
-## Phase 03: Registration, Profile and Preferences
+## Phase 03: Telegram Integration and Core Anonymous Chat
 
-- Complete shared profile services, validation, privacy and notification preferences. **NOT STARTED**
-- Integrate photo submission/moderation end-to-end. **NOT STARTED**
-- Verify full onboarding/edit workflows. **NOT STARTED**
+- Create pre-implementation audit and reuse Phase 02 shared repositories/Redis client. **COMPLETED**
+- Add transactional Telegram registration/profile refresh; preserve balances, preferences and account restrictions. **COMPLETED** in temporary SQLite service/middleware tests.
+- Add profile validation, completion/referral ledger idempotency, visibility and account activation. **COMPLETED** in isolated tests.
+- Enforce Redis presence/queue, stale cleanup, mutual filters, no-self matching and concurrent pairing with durable SQLite sessions. **COMPLETED** in service tests and disposable Redis 7 checks.
+- Persist session lifecycle/history, validate relay participants and reconcile stale state after restart. **COMPLETED** in isolated service tests. No live bot restart was run.
+- Add anonymous copy relay for text and supported media, persistent blocks and session-bound reports. **COMPLETED** in mocked Telegram/service tests.
+- Add authenticated Admin API access/review for reports, blocks, status and chat metadata. **COMPLETED** in API tests.
+- Run Telegram polling against Telegram and deploy the new Compose stack. **NOT STARTED**
 
-## Phase 04: Matchmaking and Presence
+**Phase status: COMPLETED (code and isolated verification; not deployed).**
 
-- Complete symmetric filters, queue recovery, stale cleanup and concurrency behavior. **NOT STARTED**
-- Verify matching and restart behavior against real Redis. **NOT STARTED**
-- Complete atomic paid-search and refund semantics for every path. **NOT STARTED**
+## Phase 04: Moderation and Privacy Operations
 
-## Phase 05: Chat, Contacts and Privacy
+- Complete photo submission/review integration and notification preferences. **NOT STARTED**
+- Define retention and operational review policy for report/chat audit data. **NOT STARTED**
+- Add expanded admin moderation workflows and role controls. **NOT STARTED**
 
-- Complete session-scoped relay/end/next and block enforcement at each entry point. **NOT STARTED**
-- Complete contacts, reports, moderation outcomes and privacy controls. **NOT STARTED**
-- Define and verify retention/deletion behavior. **NOT STARTED**
+## Phase 05: Coins, Referrals and Payments
 
-## Phase 06: Coins, Referrals and Payments
-
-- Complete idempotent coin/reward/referral services across all bot handlers. **NOT STARTED**
+- Complete idempotent coin/reward/referral semantics across all legacy handlers. **IN PROGRESS**; registration, completion and search charges use ledger transactions; remaining handlers need audit.
 - Validate Telegram Stars orders/charge IDs and one-time fulfillment. **NOT STARTED**
-- Implement provider-specific verification/reconciliation only for approved providers. **NOT STARTED**
+- Implement approved provider verification/reconciliation. **NOT STARTED**
 
-## Phase 07: Admin API and Authorization
+## Phase 06: Admin API and Authorization
 
-- Complete admin identities, roles and permission checks. **NOT STARTED**
-- Complete user management, reports, financial reporting and moderation endpoints. **NOT STARTED**
-- Add audit coverage, pagination, readiness and API security tests. **NOT STARTED**
+- Complete admin identities, roles and per-operation permission checks. **NOT STARTED**
+- Complete user management and financial reporting endpoints. **NOT STARTED**
+- Add broad audit coverage, pagination, readiness and API security tests. **NOT STARTED**
 
-## Phase 08: Durable Background Jobs
+## Phase 07: Durable Background Jobs
 
 - Implement worker consumption, retries, recovery and graceful shutdown. **NOT STARTED**
 - Complete reliable broadcasts and notifications. **NOT STARTED**
 - Add job observability and failure tests. **NOT STARTED**
 
-## Phase 09: Persian RTL Admin Dashboard
+## Phase 08: Persian RTL Admin Dashboard
 
 - Select frontend stack and finalize API contracts. **NOT STARTED**
-- Implement responsive RTL user, analytics, moderation, payment and broadcast screens. **NOT STARTED**
-- Implement advertising, roles/settings and audit interfaces. **NOT STARTED**
+- Implement responsive user, analytics, moderation, payment and broadcast screens. **NOT STARTED**
+- Implement advertising, role/settings and audit interfaces. **NOT STARTED**
 
-## Phase 10: Advertising and Product Operations
+## Phase 09: Advertising and Product Operations
 
 - Implement campaign/creative eligibility and delivery controls. **NOT STARTED**
 - Add operational financial and campaign reporting. **NOT STARTED**
 
-## Phase 11: Security, Performance and Reliability
+## Phase 10: Security, Performance and Reliability
 
-- Complete threat review, privacy review, rate-limit policy and secret rotation. **NOT STARTED**
-- Add real Redis/PostgreSQL-decommission/SQLite load and failure testing as appropriate. **NOT STARTED**
-- Add metrics, alerts, readiness and recovery drills. **NOT STARTED**
+- Complete threat/privacy review and secret rotation. **NOT STARTED**
+- Add SQLite load/failure testing, operational metrics, alerts and readiness probes. **NOT STARTED**
+- Review the preserved PostgreSQL volume before any future retirement. **NOT STARTED**
 
-## Phase 12: Production Deployment and Acceptance
+## Phase 11: Staged Deployment
 
-- Perform staged build/start with one bot poller and shared SQLite mount. **NOT STARTED**
-- Verify backup/restore and migration on deployment data. **NOT STARTED**
+- Perform staged build/start with one polling bot and shared SQLite mount. **NOT STARTED**
+- Verify backup/restore and migration against reviewed deployment data. **NOT STARTED**
 - Complete production rollout and operational acceptance. **NOT STARTED**
+
+## Phase 12: Post-Deployment Acceptance
+
+- Verify registration, matching, relay, reports and Admin API in the deployed environment. **NOT STARTED**
+- Verify monitoring, incident response and recovery procedures. **NOT STARTED**
+- Record operational sign-off and remaining risks. **NOT STARTED**
 
 ## Status Definitions
 

@@ -136,10 +136,87 @@ def users(q: str = "", limit: int = 50, db=Depends(db_session)):
             "user_id": row["user_id"], "username": row["username"],
             "display_name": row["display_name"] or row["first_name"], "gender": row["gender"],
             "age": row["age"], "city": row["city"], "coins": row["coins"],
-            "is_blocked": bool(row["is_blocked"]), "photo_status": row["photo_status"],
+            "is_active": bool(row["is_active"]), "is_blocked": bool(row["is_blocked"]), "photo_status": row["photo_status"],
         }
         for row in rows
     ]
+
+
+@app.put("/admin/users/{user_id}/status", dependencies=[Depends(require_admin_request)])
+def set_user_status(user_id: int, active: bool, db=Depends(db_session)):
+    with transaction(db):
+        result = db.execute("UPDATE users SET is_active=? WHERE user_id=?", (int(active), user_id))
+        if result.rowcount != 1:
+            raise HTTPException(404, "User not found")
+        db.execute("INSERT INTO admin_audit(admin_id,action,target,detail) VALUES(?,?,?,?)",
+                   (settings.admin_actor_id, "user_status_changed", str(user_id), "active" if active else "inactive"))
+    return {"user_id": user_id, "is_active": active}
+
+
+@app.get("/admin/blocks", dependencies=[Depends(require_admin_request)])
+def blocks(limit: int = 100, db=Depends(db_session)):
+    rows = db.execute(
+        "SELECT owner_id,target_id,created_at FROM blocks ORDER BY created_at DESC LIMIT ?",
+        (max(1, min(limit, 500)),),
+    ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/admin/reports", dependencies=[Depends(require_admin_request)])
+def reports(status: Literal["pending", "reviewed", "dismissed", "actioned"] | None = "pending",
+            limit: int = 100, db=Depends(db_session)):
+    if status:
+        rows = db.execute(
+            "SELECT id,reporter_id,reported_user_id,session_id,reason,status,created_at,reviewed_at,reviewer_id "
+            "FROM reports WHERE status=? ORDER BY created_at LIMIT ?", (status, max(1, min(limit, 500)))
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT id,reporter_id,reported_user_id,session_id,reason,status,created_at,reviewed_at,reviewer_id "
+            "FROM reports ORDER BY created_at LIMIT ?", (max(1, min(limit, 500)),)
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+class ReportDecision(BaseModel):
+    status: Literal["reviewed", "dismissed", "actioned"]
+    detail: str = Field(default="", max_length=500)
+
+
+@app.put("/admin/reports/{report_id}", dependencies=[Depends(require_admin_request)])
+def decide_report(report_id: int, payload: ReportDecision, db=Depends(db_session)):
+    now = int(datetime.now(timezone.utc).timestamp())
+    with transaction(db):
+        result = db.execute(
+            "UPDATE reports SET status=?,reviewed_at=?,reviewer_id=? WHERE id=? AND status='pending'",
+            (payload.status, now, settings.admin_actor_id, report_id),
+        )
+        if result.rowcount != 1:
+            raise HTTPException(404, "Pending report not found")
+        db.execute("INSERT INTO admin_audit(admin_id,action,target,detail) VALUES(?,?,?,?)",
+                   (settings.admin_actor_id, "report_decided", str(report_id), payload.detail))
+    return {"id": report_id, "status": payload.status}
+
+
+@app.get("/admin/chats", dependencies=[Depends(require_admin_request)])
+def chat_sessions(status: Literal["active", "ended"] | None = None, limit: int = 100, db=Depends(db_session)):
+    query = "SELECT id,user_a,user_b,status,started_at,ended_at FROM chat_sessions"
+    params: tuple = ()
+    if status:
+        query += " WHERE status=?"
+        params = (status,)
+    query += " ORDER BY started_at DESC LIMIT ?"
+    rows = db.execute(query, (*params, max(1, min(limit, 500)))).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.get("/admin/audit", dependencies=[Depends(require_admin_request)])
+def admin_audit(limit: int = 100, db=Depends(db_session)):
+    rows = db.execute(
+        "SELECT id,admin_id,action,target,detail,created_at FROM admin_audit ORDER BY created_at DESC,id DESC LIMIT ?",
+        (max(1, min(limit, 500)),),
+    ).fetchall()
+    return [dict(row) for row in rows]
 
 
 @app.put("/admin/settings/{key}", dependencies=[Depends(require_admin_request)])

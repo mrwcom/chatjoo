@@ -2,10 +2,12 @@
 
 ربات تلگرام و Admin API از یک فایل SQLite و یک لایه اتصال/repository مشترک استفاده می‌کنند. SQLite تنها مرجع دائمی کاربران، روابط، موجودی سکه، تنظیمات، پرداخت‌ها، moderation و audit است. Redis فقط برای حضور، صف و جفت‌سازی موقت، قفل، cache، محدودسازی نرخ و اعلان موقت jobهاست.
 
+کد Phase 03 اکنون ثبت/به‌روزرسانی کاربر، پروفایل، صف جستجوی Redis، نشست پایدار چت، relay ناشناس، block و report را به این معماری وصل می‌کند. این تغییرات تست شده‌اند اما Compose جدید هنوز deploy نشده و polling واقعی تلگرام اجرا نشده است؛ برای وضعیت دقیق [گزارش Phase 03](PHASE_03_REPORT.md) را ببین.
+
 ## راه‌اندازی
 
 1. `.env.example` را به `.env` کپی و مقادیر محرمانه را با مقادیر قوی جایگزین کن. برای استفاده از Compose، `BOT_TOKEN`، `ADMIN_API_TOKEN` و `REDIS_PASSWORD` را تنظیم کن.
-2. قبل از ارتقای فایل SQLite قدیمی، مراحل [راهنمای migration](SQLITE_MIGRATION_GUIDE.md) را اجرا کن. دیتابیس موجود بدون مسیر backup محافظت‌شده migrate نمی‌شود.
+2. قبل از ارتقای فایل SQLite قدیمی، مراحل [راهنمای migration](SQLITE_MIGRATION_GUIDE.md) را اجرا کن. دیتابیس دارای migration معوق، بدون مسیر backup محافظت‌شده ارتقا پیدا نمی‌کند.
 3. اجرا: `docker compose up -d --build`
 4. API محلی روی `http://127.0.0.1:8088` در دسترس است؛ برای انتشار بیرونی TLS و reverse proxy لازم است.
 5. وضعیت log و سرویس‌ها: `docker compose ps` و `docker compose logs admin_api bot migrate`.

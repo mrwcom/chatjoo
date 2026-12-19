@@ -15,6 +15,7 @@ SEARCH_TYPES = ("random", "girl", "boy", "sameage", "nearby")
 
 _ENQUEUE_SEARCH = """
 if redis.call('EXISTS', KEYS[1]) == 1 then return 0 end
+if redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 redis.call('SET', KEYS[2], ARGV[1], 'EX', ARGV[2])
 redis.call('ZADD', KEYS[3], ARGV[3], ARGV[4])
 redis.call('ZADD', KEYS[4], ARGV[3], ARGV[4])
@@ -22,6 +23,7 @@ return 1
 """
 
 _PAIR_USERS = """
+if ARGV[5] == ARGV[6] then return 0 end
 if redis.call('EXISTS', KEYS[1]) == 1 or redis.call('EXISTS', KEYS[2]) == 1 then return 0 end
 if ARGV[3] == '1' and (redis.call('EXISTS', KEYS[3]) == 0 or redis.call('EXISTS', KEYS[4]) == 0) then return 0 end
 redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[4])
@@ -41,10 +43,20 @@ return 1
 """
 
 _END_CHAT = """
-if redis.call('GET', KEYS[1]) ~= ARGV[1] then return 0 end
-if redis.call('GET', KEYS[2]) ~= ARGV[1] then return 0 end
-redis.call('DEL', KEYS[1], KEYS[2], KEYS[3])
-return 1
+local removed = 0
+for i=1,2 do
+    if redis.call('GET', KEYS[i]) == ARGV[1] then
+        removed = removed + redis.call('DEL', KEYS[i])
+    end
+end
+removed = removed + redis.call('DEL', KEYS[3])
+return removed
+"""
+
+_CANCEL_SEARCH = """
+local removed = redis.call('DEL', KEYS[1])
+for i=2,#KEYS do redis.call('ZREM', KEYS[i], ARGV[1]) end
+return removed
 """
 
 _REFRESH_SESSION = """
@@ -94,6 +106,35 @@ class RuntimeStore:
                 keys.append(f"{PREFIX}session:{session_id}")
         return await self.client.delete(*set(keys)) if keys else 0
 
+    async def clear_searches(self):
+        keys = []
+        async for key in self.client.scan_iter(match=f"{PREFIX}search:*"):
+            keys.append(key)
+        keys.extend([f"{PREFIX}queue:all", *(f"{PREFIX}queue:{kind}" for kind in SEARCH_TYPES)])
+        return await self.client.delete(*keys) if keys else 0
+
+    async def remove_stale_searches(self, is_eligible, preserve_user_id: int | None = None):
+        """Prune expired, malformed, inactive or no-longer-eligible queue entries."""
+        now = time.time()
+        removed = 0
+        for queue in (f"{PREFIX}queue:all", *(f"{PREFIX}queue:{kind}" for kind in SEARCH_TYPES)):
+            await self.client.zremrangebyscore(queue, "-inf", now - SEARCH_TTL)
+        for candidate_id in await self.client.zrange(f"{PREFIX}queue:all", 0, -1):
+            if preserve_user_id is not None and int(candidate_id) == preserve_user_id:
+                continue
+            raw = await self.client.get(f"{PREFIX}search:{candidate_id}")
+            valid = False
+            if raw:
+                try:
+                    criteria = json.loads(raw)
+                    valid = criteria.get("kind") in SEARCH_TYPES and await is_eligible(int(candidate_id), criteria)
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    valid = False
+            if not valid:
+                await self.cancel_search(int(candidate_id))
+                removed += 1
+        return removed
+
     async def touch_presence(self, user_id: int, ttl: int = PRESENCE_TTL):
         return await self.client.set(f"{PREFIX}presence:{user_id}", "1", ex=ttl)
 
@@ -134,16 +175,12 @@ class RuntimeStore:
         return candidates
 
     async def cancel_search(self, user_id: int) -> bool:
-        raw = await self.client.get(f"{PREFIX}search:{user_id}")
-        pipe = self.client.pipeline(transaction=True)
-        pipe.delete(f"{PREFIX}search:{user_id}")
-        pipe.zrem(f"{PREFIX}queue:all", str(user_id))
-        if raw:
-            pipe.zrem(f"{PREFIX}queue:{json.loads(raw).get('kind', 'random')}", str(user_id))
-        results = await pipe.execute()
-        return bool(results[0])
+        keys = [f"{PREFIX}search:{user_id}", f"{PREFIX}queue:all"] + [f"{PREFIX}queue:{kind}" for kind in SEARCH_TYPES]
+        return bool(await self.client.eval(_CANCEL_SEARCH, len(keys), *keys, user_id))
 
     async def pair_searches(self, user_id: int, partner_id: int, ttl: int = CHAT_TTL) -> str | None:
+        if user_id == partner_id:
+            return None
         session_id = str(uuid.uuid4())
         users = json.dumps(sorted((int(user_id), int(partner_id))))
         result = await self.client.eval(
@@ -156,6 +193,8 @@ class RuntimeStore:
         return session_id if result else None
 
     async def set_active_chat(self, user_id: int, partner_id: int, ttl: int = CHAT_TTL) -> str | None:
+        if user_id == partner_id:
+            return None
         session_id = str(uuid.uuid4())
         users = json.dumps(sorted((int(user_id), int(partner_id))))
         result = await self.client.eval(
@@ -179,6 +218,19 @@ class RuntimeStore:
         if not refreshed:
             return None
         return session_id
+
+    async def session_participants(self, user_id: int) -> tuple[str, list[int]] | None:
+        session_id = await self.client.get(f"{PREFIX}pair:{user_id}")
+        if not session_id:
+            return None
+        raw = await self.client.get(f"{PREFIX}session:{session_id}")
+        if not raw:
+            return session_id, [int(user_id)]
+        try:
+            participants = [int(value) for value in json.loads(raw)]
+        except (ValueError, TypeError, json.JSONDecodeError):
+            return session_id, [int(user_id)]
+        return session_id, participants
 
     async def end_chat(self, user_id: int, partner_id: int, session_id: str | None = None) -> bool:
         session_id = session_id or await self.active_session(user_id, partner_id)
